@@ -24,6 +24,7 @@ import { canRoll, rollOutcome, rollNet, type GachaOutcome, type RollDenial } fro
 import { parseLine, habitKey, taskKeys, decideAction, inScanScope, type ScanScope } from "./scan.js";
 import {
   parseThresholds, parseBands, pendingOf, pendingChips, matchChips, countBatches, taskBlock,
+  reviewedUnknowns, processedAfter,
   scoreOf, type Match, type Session, type Threshold, type Band,
 } from "./gaming.js";
 import { CritStreak, AffordabilityTracker } from "./toasts.js";
@@ -136,6 +137,15 @@ export default class MilleFeuillePlugin extends Plugin {
     await this.reloadSessions();
   }
 
+  /** §V100: save one draft row in place, raise `reviewed`. Returns false when the row is gone. */
+  async saveDraftRow(id: string, index: number, m: Match, reviewed: number, focus?: string): Promise<boolean> {
+    const g = this.settings.gaming;
+    if (!g.enabled) return false; // §V58
+    const ok = await this.store.saveDraftRow(g.folder, id, index, m, reviewed, focus);
+    await this.reloadSessions();
+    return ok;
+  }
+
   /** §V76: answer the focus prompt once for a session (an empty answer still counts). */
   async setFocus(id: string, focus: string): Promise<void> {
     const g = this.settings.gaming;
@@ -154,6 +164,7 @@ export default class MilleFeuillePlugin extends Plugin {
     if (!g.enabled) return null; // §V58
     const s = this.sessionOf(id);
     if (!s) return null;
+    if (reviewedUnknowns(s) > 0) { notify(`Session ${id}: fill the ? first, then process`); return null; } // §V97
     const pending = pendingOf(s);
     if (pending.length === 0) return null; // §V68 nothing pending → no task
     const ts = this.thresholds(), bs = this.bands();
@@ -161,7 +172,7 @@ export default class MilleFeuillePlugin extends Plugin {
     const taskFile = await this.store.readTaskFile(g.taskFile);
     const ordinal = countBatches(taskFile, id) + 1; // §V63 ordinal from the task file, not stored
     await this.store.appendTask(g.taskFile, taskBlock(id, ordinal, pending, ts, bs, g.taskTag));
-    await this.store.setProcessed(g.folder, id, s.matches.length); // §V63 step 3
+    await this.store.setProcessed(g.folder, id, processedAfter(s)); // §V63 step 3, §V96 never past a draft row
     await this.reloadSessions();
     notify(`Session ${id}: ${pending.length} match${pending.length === 1 ? "" : "es"} batched, +${chips}🪙 waiting on the task`);
     return chips;
@@ -171,7 +182,7 @@ export default class MilleFeuillePlugin extends Plugin {
   async processAllSessions(): Promise<void> {
     if (!this.settings.gaming.enabled) return; // §V58
     const ids = this.sessions
-      .filter(({ session }) => pendingOf(session).length > 0)
+      .filter(({ session }) => pendingOf(session).length > 0 && reviewedUnknowns(session) === 0) // §V97
       .map(({ session }) => session.id)
       .sort(); // oldest-first
     if (!ids.length) { notify("Nothing to process, every session is clear"); return; }

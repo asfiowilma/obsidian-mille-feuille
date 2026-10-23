@@ -8,7 +8,7 @@ import { groupByMonth, collapseByMonth, dedupeCreditsByFile } from "./ledger.js"
 import { jsonBlock, parseJsonBlock, parseJsonBlockStrict } from "./jsonblock.js";
 import { tableBlock, parseLedgerBlockStrict, unionLedger, byPath } from "./table.js";
 import {
-  appendMatchRow, parseSessionNote, sessionNote, setFrontmatterField, insertTask,
+  appendMatchRow, replaceMatchRow, parseSessionNote, sessionNote, setFrontmatterField, insertTask,
   type Match, type Session,
 } from "./gaming.js";
 
@@ -236,6 +236,24 @@ export class VaultStore {
     let content = existing ?? sessionNote(id, focus);
     if (existing && focus) content = setFrontmatterField(content, "focus", focus); // §V76 once per session
     await this.writeFile(path, appendMatchRow(content, m));
+  }
+
+  /**
+   * §V100: write the edited row back in place and raise `reviewed` (never lowered). The note's own
+   * `reviewed` is re-read here, so a stale screen cannot move it backwards.
+   */
+  async saveDraftRow(folder: string, id: string, index: number, m: Match, reviewed: number, focus?: string): Promise<boolean> {
+    const path = this.sessionPath(folder, id);
+    let content = await this.readFile(path);
+    if (content === null) return false;
+    const next = replaceMatchRow(content, index, m);
+    if (next === null) return false;
+    content = next;
+    const was = parseSessionNote(content, id).session.reviewed ?? 0;
+    if (reviewed > was) content = setFrontmatterField(content, "reviewed", reviewed);
+    if (focus !== undefined) content = setFrontmatterField(content, "focus", focus); // §V76
+    await this.writeFile(path, content);
+    return true;
   }
 
   /** §V76: write the focus goal without logging a match (an empty goal still counts as answered). */

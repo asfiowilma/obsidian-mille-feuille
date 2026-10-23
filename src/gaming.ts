@@ -38,6 +38,11 @@ export const DEFAULT_GAMING: GamingConfig = {
 
 export type RayState = "none" | "secured" | "stolen";
 
+/** §V95 a cell the watcher could not read (`?`) or read with doubt (`~`). Never part of scoring. */
+export type FieldState = "unknown" | "check";
+export type StateKey = "farm" | "ray" | "focus";
+export type MatchState = Partial<Record<StateKey, FieldState>>;
+
 export interface Match {
   n: number; // row number, 1-based, over readable rows only (§V75)
   mon: string;
@@ -47,6 +52,7 @@ export interface Match {
   points: number;
   ray: RayState;
   focus: boolean;
+  state?: MatchState; // §V95 absent on a plain row. An unknown cell holds its neutral value (null / none / false).
 }
 
 export type Stat = "deaths" | "farm" | "damage" | "points" | "ray" | "focus";
@@ -70,6 +76,10 @@ export interface Session {
   focus?: string;
   processed: number;
   matches: Match[];
+  draft?: boolean; // §V96 watcher-written note: only rows 1..reviewed are payable
+  reviewed?: number;
+  season?: number;
+  boss?: string; // §V99 display name of the season boss; rows keep `ray` / `farm`
 }
 
 // Field ranges for the log screen. §V71 clamps every typed value and every step to these.
@@ -191,30 +201,51 @@ function num(s: string): number | null {
   return /^\d+$/.test(s) ? Number(s) : null;
 }
 
-/** One table row → Match, or null when it can't be read (the caller counts it). §V75 */
+/** One table row → Match, or null when it can't be read (the caller counts it). §V75,§V95 */
 export function parseRow(line: string, n: number): Match | null {
   const c = cells(line);
   if (!c || c.length !== 8 || isSep(c)) return null;
   const [, mon, dth, lv, ray, dmg, pts, f] = c;
   const deaths = num(dth), damage = num(dmg), points = num(pts);
   if (deaths === null || damage === null || points === null) return null;
-  const farm = lv === "" || lv === "-" ? null : num(lv);
-  if (lv !== "" && lv !== "-" && farm === null) return null;
-  const rayState: RayState | null =
-    ray === "" || ray === "-" || ray === "none" ? "none"
-    : ray === "secured" ? "secured"
-    : ray === "steal" || ray === "stolen" ? "stolen"
-    : null;
+  const state: MatchState = {};
+  let farm: number | null = null;
+  if (lv === "?") state.farm = "unknown";
+  else if (lv !== "" && lv !== "-") {
+    farm = num(lv);
+    if (farm === null) return null;
+  }
+  let rayState: RayState | null = "none";
+  if (ray === "?") state.ray = "unknown";
+  else {
+    const check = ray.startsWith("~"); // §V95 only a real outcome can carry the check flag
+    const word = check ? ray.slice(1) : ray;
+    rayState =
+      !check && (word === "" || word === "-" || word === "none") ? "none"
+      : word === "secured" ? "secured"
+      : word === "steal" || word === "stolen" ? "stolen"
+      : null;
+    if (rayState !== null && check) state.ray = "check";
+  }
   if (rayState === null) return null;
-  const focus = f === "y" || f === "yes";
-  if (!focus && f !== "n" && f !== "no" && f !== "" && f !== "-") return null;
-  return { n, mon, deaths, farm, damage, points, ray: rayState, focus };
+  let focus = false;
+  if (f === "?") state.focus = "unknown";
+  else {
+    focus = f === "y" || f === "yes";
+    if (!focus && f !== "n" && f !== "no" && f !== "" && f !== "-") return null;
+  }
+  const m: Match = { n, mon, deaths, farm, damage, points, ray: rayState, focus };
+  if (Object.keys(state).length) m.state = state;
+  return m;
 }
 
 export function rowOf(m: Match, n: number): string {
-  const lv = m.farm === null ? "-" : String(m.farm);
-  const ray = m.ray === "none" ? "-" : m.ray === "stolen" ? "steal" : "secured";
-  return `| ${n} | ${m.mon} | ${m.deaths} | ${lv} | ${ray} | ${m.damage} | ${m.points} | ${m.focus ? "y" : "n"} |`;
+  const st = m.state ?? {};
+  const lv = st.farm === "unknown" ? "?" : m.farm === null ? "-" : String(m.farm);
+  const word = m.ray === "none" ? "-" : m.ray === "stolen" ? "steal" : "secured";
+  const ray = st.ray === "unknown" ? "?" : st.ray === "check" && m.ray !== "none" ? `~${word}` : word;
+  const f = st.focus === "unknown" ? "?" : m.focus ? "y" : "n";
+  return `| ${n} | ${m.mon} | ${m.deaths} | ${lv} | ${ray} | ${m.damage} | ${m.points} | ${f} |`;
 }
 
 /** Read a match note. Unreadable rows are skipped and counted; they never take a row number. §V75 */
@@ -237,6 +268,15 @@ export function parseSessionNote(content: string, fallbackId: string): { session
   }
   const session: Session = { id, processed: Number.isFinite(processed) ? processed : 0, matches };
   if (focus) session.focus = focus;
+  if (field("draft") === "true") { // §V96 a note without `draft` stays exactly as before
+    const reviewed = Number(field("reviewed") ?? 0);
+    session.draft = true;
+    session.reviewed = Number.isFinite(reviewed) && reviewed > 0 ? reviewed : 0;
+    const season = field("season");
+    if (season && Number.isFinite(Number(season))) session.season = Number(season);
+    const boss = field("boss");
+    if (boss) session.boss = boss;
+  }
   return { session, unreadable };
 }
 
@@ -251,11 +291,35 @@ export function appendMatchRow(content: string, m: Match): string {
   const lines = content.split("\n");
   let last = -1;
   for (let i = 0; i < lines.length; i++) if (cells(lines[i])) last = i;
-  const n = parseSessionNote(content, "").session.matches.length + 1;
+  const prev = parseSessionNote(content, "").session;
+  const n = prev.matches.length + 1;
   const row = rowOf(m, n);
-  if (last < 0) return `${content.replace(/\n*$/, "\n")}\n${TABLE_HEAD}\n${TABLE_SEP}\n${row}\n`;
-  lines.splice(last + 1, 0, row);
-  return lines.join("\n");
+  let out: string;
+  if (last < 0) out = `${content.replace(/\n*$/, "\n")}\n${TABLE_HEAD}\n${TABLE_SEP}\n${row}\n`;
+  else {
+    lines.splice(last + 1, 0, row);
+    out = lines.join("\n");
+  }
+  // §V101 a hand-played row on a fully reviewed draft note is already confirmed; left alone it would sit unpayable behind `reviewed`
+  if (prev.draft && (prev.reviewed ?? 0) >= prev.matches.length) out = setFrontmatterField(out, "reviewed", n);
+  return out;
+}
+
+/** Rewrite the row at 0-based `index` (over readable rows) in place. Null when there is no such row. §V100 */
+export function replaceMatchRow(content: string, index: number, m: Match): string | null {
+  const lines = content.split("\n");
+  const start = (FM_RE.exec(content)?.[0] ?? "").split("\n").length - 1;
+  let seen = 0;
+  for (let i = start; i < lines.length; i++) {
+    const c = cells(lines[i]);
+    if (!c || isSep(c) || c[0] === "#") continue;
+    if (!parseRow(lines[i], 0)) continue; // unreadable rows never take a number (§V75)
+    if (seen++ === index) {
+      lines[i] = rowOf(m, index + 1);
+      return lines.join("\n");
+    }
+  }
+  return null;
 }
 
 /** Set (or add) one frontmatter field. The plugin owns `processed`; `focus` is written once. §V63,§V76 */
@@ -273,8 +337,22 @@ export function setFrontmatterField(content: string, key: string, value: string 
 
 /** Matches no batch covers yet. Paid state is derived from `processed`, never a per-match flag. §V64 */
 export function pendingOf(s: Session): Match[] {
-  return s.matches.slice(s.processed);
+  return s.matches.slice(s.processed, s.draft ? s.reviewed ?? 0 : undefined); // §V96
 }
+
+/** Reviewed rows that still hold a `?`. Process stays off while this is above 0. §V97 */
+export function reviewedUnknowns(s: Session): number {
+  if (!s.draft) return 0;
+  return s.matches.slice(0, s.reviewed ?? 0).filter((m) => Object.values(m.state ?? {}).includes("unknown")).length;
+}
+
+/** Where `processed` lands after a batch: the end of what the batch covered, never a draft row. §V96 */
+export function processedAfter(s: Session): number {
+  return s.processed + pendingOf(s).length;
+}
+
+/** The log screen's boss label. §V99 */
+export const bossOf = (s: Pick<Session, "boss"> | null | undefined): string => s?.boss || "Boss";
 
 export function pendingChips(s: Session, ts: Threshold[], bs: Band[]): number {
   return pendingOf(s).reduce((a, m) => a + matchChips(m, ts, bs), 0);

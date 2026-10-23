@@ -9,7 +9,7 @@ import { aggregate } from "./ledger.js";
 import type { SpendEntry, ClaimEntry } from "./ledger.js";
 import { gachaActive, todayRollCount } from "./gacha.js";
 import {
-  CAPS, scoreOf, chipsOf, bandCap, matchChips, pendingOf, pendingChips,
+  CAPS, scoreOf, chipsOf, bandCap, matchChips, pendingOf, pendingChips, reviewedUnknowns, bossOf,
   type Match, type Session, type Threshold, type Band, type RayState,
 } from "./gaming.js";
 
@@ -49,28 +49,74 @@ const formFrom = (r: Reward): FormState => ({
 type ShopSort = "name" | "price-low" | "price-high";
 
 // §V62 log-screen state. Raw stats only — the score and the chips are derived on every paint.
+// §V95 `ray` / `focus` null and `farmUnk` mean the watcher left a `?`; `auto` holds the fields it
+// filled that she has not touched, so the mark goes away on the first edit (§V98).
 interface MatchForm {
   mon: string;
   deaths: number;
   farm: number | null;
   damage: number; // thousands
-  points: number;
-  ray: RayState;
-  focus: boolean;
+  points: number; // the in-game score on the end card
+  ray: RayState | null;
+  focus: boolean | null;
+  farmUnk: boolean;
+  rayCheck: boolean;
+  auto: Set<string>;
 }
-const blankMatch = (): MatchForm => ({ mon: "", deaths: 0, farm: null, damage: 0, points: 0, ray: "none", focus: false });
+const blankMatch = (): MatchForm => ({
+  mon: "", deaths: 0, farm: null, damage: 0, points: 0, ray: "none", focus: false,
+  farmUnk: false, rayCheck: false, auto: new Set(),
+});
 
-// Human labels for the thresholds that fired. §V62
-const TH_LABEL: Record<string, (op: string, v: number | string) => string> = {
-  deaths: (op, v) => `Deaths ${op} ${v}`,
-  farm: (op, v) => `Level ${op} ${v} at Ray`,
-  damage: (op, v) => `${v}k damage`,
-  points: (op, v) => `${v} points`,
-  ray: (_op, v) => (v === "stolen" ? "Stole Rayquaza" : "Secured Rayquaza"),
-  focus: () => "Focus goal",
+/** A saved row → form. `fresh` = a draft row she has not confirmed yet, so its known values are auto. */
+const formOf = (m: Match, fresh: boolean): MatchForm => {
+  const st = m.state ?? {};
+  const auto = new Set<string>();
+  if (fresh) {
+    for (const k of ["mon", "points", "deaths", "damage"]) auto.add(k);
+    if (st.farm !== "unknown") auto.add("farm");
+    if (st.ray !== "unknown") auto.add("ray");
+  }
+  return {
+    mon: m.mon, deaths: m.deaths, farm: m.farm, damage: m.damage, points: m.points,
+    ray: st.ray === "unknown" ? null : m.ray,
+    focus: st.focus === "unknown" ? null : m.focus,
+    farmUnk: st.farm === "unknown", rayCheck: st.ray === "check", auto,
+  };
 };
-const thLabel = (t: Threshold): string =>
-  `${(TH_LABEL[t.stat] ?? (() => t.stat))(t.op, t.val)} +${t.pts}`;
+
+/** Form → Match. An unknown field keeps its `?` and holds a neutral value, so it never scores. §V95 */
+const matchOf = (f: MatchForm, n: number): Match => {
+  const state: Match["state"] = {};
+  if (f.farmUnk) state.farm = "unknown";
+  if (f.ray === null) state.ray = "unknown";
+  else if (f.rayCheck) state.ray = "check";
+  if (f.focus === null) state.focus = "unknown";
+  const m: Match = {
+    n, mon: f.mon, deaths: f.deaths, farm: f.farmUnk ? null : f.farm, damage: f.damage, points: f.points,
+    ray: f.ray ?? "none", focus: f.focus ?? false,
+  };
+  if (Object.keys(state).length) m.state = state;
+  return m;
+};
+
+/** How many of Level / boss outcome / focus still need her. */
+const openOf = (m: Match): number => Object.keys(m.state ?? {}).length;
+
+// Human labels for the thresholds that fired. §V62,§V99 the boss name is display copy only.
+// "Score" is the in-game score (the `points` field); the live box says "points" for the threshold sum.
+const thLabel = (t: Threshold, boss: string): string => {
+  const v = t.val;
+  const text =
+    t.stat === "deaths" ? `Deaths ${t.op} ${v}`
+    : t.stat === "farm" ? `Level ${t.op} ${v} at ${boss}`
+    : t.stat === "damage" ? `${v}k damage`
+    : t.stat === "points" ? `Score ${t.op} ${v}`
+    : t.stat === "ray" ? (v === "stolen" ? `Stole ${boss}` : `Secured ${boss}`)
+    : t.stat === "focus" ? "Focus goal"
+    : t.stat;
+  return `${text} +${t.pts}`;
+};
 
 // §V44 nothing-result copy, random per roll.
 const NOTHING_TEXT = ["Nope! LMAO 🤣", "Nope! 🤣", "Better luck... nah 💀", "Empty. Skill issue."];
@@ -96,6 +142,10 @@ export class MilleFeuilleView extends ItemView {
   private gachaAnimating = false;
   private matchForm = blankMatch();
   private focusDraft = "";
+  // §V98 review mode: which draft note and which row is on screen. null = hand-played match.
+  private draftId: string | null = null;
+  private draftIdx = 0;
+  private savedRows = new Set<number>(); // rows she saved out of order, so `reviewed` can catch up
 
   constructor(leaf: WorkspaceLeaf, private plugin: MilleFeuillePlugin) {
     super(leaf);
@@ -501,10 +551,23 @@ export class MilleFeuilleView extends ItemView {
 
   /** Public entry for the "Log a match" command. §I.cmd */
   openMatch(): void {
-    this.matchForm = blankMatch();
     this.focusDraft = "";
+    this.savedRows = new Set();
+    // §V98 the oldest draft note with unreviewed rows takes the screen; no draft → today's behaviour
+    const draft = this.plugin.sessions
+      .map((x) => x.session)
+      .filter((s) => s.draft && (s.reviewed ?? 0) < s.matches.length)
+      .sort((a, b) => a.id.localeCompare(b.id))[0];
+    if (draft) this.goDraftRow(draft, draft.reviewed ?? 0);
+    else { this.draftId = null; this.matchForm = blankMatch(); }
     this.screen = "match";
     this.render();
+  }
+
+  private goDraftRow(s: Session, idx: number): void {
+    this.draftId = s.id;
+    this.draftIdx = idx;
+    this.matchForm = formOf(s.matches[idx], idx >= (s.reviewed ?? 0) && !this.savedRows.has(idx));
   }
 
   private renderGamingSec(root: HTMLElement): void {
@@ -576,19 +639,26 @@ export class MilleFeuilleView extends ItemView {
 
     const list = box.createDiv({ cls: "mf-gm-list" });
     const cap = bandCap(bs);
-    s.matches.forEach((m, i) => this.matchRow(list, m, i < s.processed, ts, bs, cap));
+    const drafts = s.draft ? Math.max(0, s.matches.length - (s.reviewed ?? 0)) : 0;
+    s.matches.forEach((m, i) => this.matchRow(list, m, i < s.processed, s.draft ? i >= (s.reviewed ?? 0) : false, ts, bs, cap));
 
     const notes: string[] = [];
+    if (drafts) notes.push(`${drafts} draft match${drafts === 1 ? "" : "es"} to review. Drafts never pay.`); // §V96
+    const blocked = reviewedUnknowns(s); // §V97
+    if (blocked) notes.push(`${blocked} reviewed match${blocked === 1 ? "" : "es"} still ha${blocked === 1 ? "s" : "ve"} a ?.`);
     const zeros = s.matches.filter((m) => matchChips(m, ts, bs) === 0).length;
     if (zeros) notes.push(`${zeros} match${zeros === 1 ? "" : "es"} scored 0. Neutral, never a penalty.`);
     if (unreadable) notes.push(`${unreadable} row${unreadable === 1 ? "" : "s"} unreadable`); // §V75
 
     const foot = box.createDiv({ cls: "mf-gm-foot" });
-    const log = foot.createEl("button", { cls: "mf-btn btn-ghost", text: "+ Log match" });
+    const log = foot.createEl("button", { cls: "mf-btn btn-ghost", text: drafts ? `Review ${drafts}` : "+ Log match" });
     log.onclick = () => this.openMatch();
     // §V73 label carries the count and the chips; disabled with its own label when nothing is new.
     const proc = foot.createEl("button", { cls: "mf-btn btn-primary" });
-    if (pending.length === 0) {
+    if (blocked) {
+      proc.setText("Fill the ? first"); // §V97
+      proc.disabled = true;
+    } else if (pending.length === 0) {
       proc.setText("Nothing new");
       proc.disabled = true;
     } else {
@@ -612,15 +682,16 @@ export class MilleFeuilleView extends ItemView {
       text: `${pending.length} pending · +${chips}🪙${stale ? ` · ${age} days ago` : ""}`,
     });
     const btn = row.createEl("button", { cls: "mf-btn btn-ghost", text: `Process ${pending.length}` });
+    btn.disabled = reviewedUnknowns(s) > 0; // §V97
     btn.onclick = () => void this.plugin.processSession(s.id); // §V82 this session only
   }
 
-  private matchRow(list: HTMLElement, m: Match, coveredRow: boolean, ts: Threshold[], bs: Band[], cap: number): void {
+  private matchRow(list: HTMLElement, m: Match, coveredRow: boolean, draftRow: boolean, ts: Threshold[], bs: Band[], cap: number): void {
     const score = scoreOf(m, ts).score;
     const chips = chipsOf(score, bs);
-    const row = list.createDiv({ cls: "mf-gm-row" + (coveredRow ? " paid" : "") });
+    const row = list.createDiv({ cls: "mf-gm-row" + (coveredRow ? " paid" : "") + (draftRow ? " draft" : "") });
     // §V69 state is never colour alone — every row says which it is.
-    setTooltip(row, coveredRow ? "Covered by a batch already" : "Pending, not batched yet");
+    setTooltip(row, coveredRow ? "Covered by a batch already" : draftRow ? "Draft, not reviewed yet. It pays after you review it." : "Pending, not batched yet");
     row.createSpan({ cls: "mf-gm-n", text: String(m.n) });
     row.createSpan({ cls: "mf-gm-mon", text: m.mon || "—" });
     pips(row, chips, cap);
@@ -628,21 +699,59 @@ export class MilleFeuilleView extends ItemView {
     row.createSpan({ cls: "mf-gm-chips" + (chips ? "" : " zero"), text: chips ? `+${chips}` : "0" });
   }
 
-  // ---------------- LOG SCREEN (§V62, §V71, §V72) ----------------
+  // ---------------- LOG SCREEN (§V62, §V71, §V72, §V98) ----------------
+  // Two modes on one screen. Review: a watcher-written draft note, one match at a time, rows are
+  // rewritten in place. Hand: no draft to review, a new row is appended as before. Same fields, same order.
   private renderMatch(root: HTMLElement): void {
     const p = this.plugin;
     const g = p.settings.gaming;
     const ts = p.thresholds(), bs = p.bands();
     const cap = bandCap(bs);
-    const id = today();
-    const session = p.sessionOf(id);
+    const dn = this.draftId ? p.sessionOf(this.draftId) : null;
+    const review = !!dn?.draft && !!dn.matches[this.draftIdx];
+    const session: Session | null = review ? dn! : p.sessionOf(today());
+    const id = session?.id ?? today();
+    const boss = bossOf(session); // §V99
     const f = this.matchForm;
-    const n = (session?.matches.length ?? 0) + 1;
+    const idx = this.draftIdx;
+    const total = session?.matches.length ?? 0;
+    const n = review ? idx + 1 : total + 1;
+    const redraw: (() => void)[] = []; // everything that follows the form state, run by paint()
 
     const head = root.createDiv({ cls: "mf-add-head" });
     const back = head.createEl("button", { cls: "mf-back", text: "‹ Back" });
     back.onclick = () => { this.screen = "home"; this.render(); }; // §V72 writes nothing
-    head.createSpan({ cls: "mf-add-ttl", text: `Match ${n} · ${id}` });
+    head.createSpan({ cls: "mf-add-ttl", text: review ? `Session ${id}` : `Match ${n} · ${id}` });
+
+    // §V98 progress strip: one dot per match, dashed while a ? or a check is left
+    const dots: HTMLElement[] = [];
+    if (review) {
+      const strip = root.createDiv({ cls: "cn-strip" });
+      session!.matches.forEach((x, k) => {
+        const d = strip.createEl("button", { cls: "cn-dot", attr: { "aria-label": `Match ${k + 1}` } });
+        d.createEl("i");
+        d.appendText(String(k + 1));
+        d.onclick = () => { this.goDraftRow(session!, k); this.render(); }; // unsaved edits on this row are dropped
+        dots.push(d);
+      });
+    }
+
+    const ttl = root.createDiv({ cls: "cn-ttl" });
+    ttl.createEl("b", { text: review ? `Match ${n} of ${total}` : "New match" });
+    const state = ttl.createSpan();
+    redraw.push(() => {
+      const open = openOf(matchOf(f, n));
+      const hard = f.farmUnk || f.ray === null || f.rayCheck;
+      state.className = "mf-badge " + (open ? "todo" : "done");
+      state.setText(open ? (hard ? "needs you" : "focus left") : "settled");
+      state.toggle(review);
+      dots.forEach((d, k) => {
+        const o = k === idx ? open : openOf(session!.matches[k]);
+        d.toggleClass("open", o > 0);
+        d.toggleClass("done", o === 0);
+        d.toggleClass("cur", k === idx);
+      });
+    });
 
     // §V76 asked once per session, inline on this screen — never a modal.
     if (g.promptFocus && session?.focus === undefined) {
@@ -653,58 +762,76 @@ export class MilleFeuilleView extends ItemView {
       fw.createEl("small", { cls: "mf-hint", text: "Asked once a day. It never changes a score." });
     }
 
-    // live readout
+    // live readout. "points" is the threshold sum; "score" below is the in-game score. §V102
     const live = root.createDiv({ cls: "mf-live" });
     const scoreEl = live.createDiv({ cls: "mf-live-box" });
     const scoreV = scoreEl.createSpan({ cls: "mf-live-v" });
-    scoreEl.createSpan({ cls: "mf-live-l", text: "score" });
+    const pointsL = scoreEl.createSpan({ cls: "mf-live-l", text: "points" });
     const chipEl = live.createDiv({ cls: "mf-live-box" });
     const chipV = chipEl.createSpan({ cls: "mf-live-v chips" });
     chipEl.createSpan({ cls: "mf-live-l", text: "chips" });
     const pipWrap = live.createDiv({ cls: "mf-live-pips" });
+    const firedLab = root.createDiv({ cls: "mf-fired-lab", text: "What scored" });
+    const fired = root.createDiv({ cls: "mf-fired" });
+    firedLab.hide();
+
+    // the "auto" mark disappears on the first edit of its field. §V98
+    const autoMark = (parent: HTMLElement, key: string): void => {
+      const el = parent.createEl("i", { cls: "au", text: "auto", attr: { title: "Filled by the watcher" } });
+      redraw.push(() => el.toggle(f.auto.has(key)));
+    };
+    const onEnter = (el: HTMLElement): void => {
+      if (review) el.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); void saveRow(); } };
+    };
 
     // Pokémon: the 8 most recent names of the folder + free text. §V83
-    const monField = field(root, "Pokémon");
-    const monRow = monField.createDiv({ cls: "mf-mons" });
-    const monInput = monField.createEl("input", { attr: { type: "text", placeholder: "Type a name" } });
+    const monField = root.createDiv({ cls: "cn-fld" });
+    autoMark(monField.createEl("label", { text: "Pokémon" }), "mon");
+    const monInput = monField.createEl("input", { cls: "cn-mon", attr: { type: "text", placeholder: "Type a name" } });
     monInput.value = f.mon;
+    onEnter(monInput);
+    const monRow = monField.createDiv({ cls: "mf-mons" });
     const paintMons = () => {
       monRow.empty();
       for (const name of recentMons(p.sessions)) {
         const b = monRow.createEl("button", { cls: "mf-mon" + (f.mon === name ? " on" : ""), text: name });
-        b.onclick = () => { f.mon = name; monInput.value = name; paintMons(); };
+        b.onclick = () => { f.mon = name; f.auto.delete("mon"); monInput.value = name; paintMons(); paint(); };
       }
     };
-    monInput.oninput = () => { f.mon = monInput.value; paintMons(); };
+    monInput.oninput = () => { f.mon = monInput.value; f.auto.delete("mon"); paintMons(); paint(); };
     paintMons();
 
-    // four numeric fields — typed entry and step buttons write the same state. §V71
-    const steppers: (() => void)[] = [];
+    // numeric fields — typed entry and step buttons write the same state. §V71
     const numeric = (
       label: string, hint: string, key: "deaths" | "farm" | "damage" | "points", step: number, unit = "",
     ): void => {
       const [lo, hi] = CAPS[key];
       const wrap = root.createDiv({ cls: "mf-step" });
       const lab = wrap.createDiv({ cls: "mf-step-lab", text: label });
+      autoMark(lab, key);
       lab.createEl("small", { text: hint });
       const ctl = wrap.createDiv({ cls: "mf-step-ctl" });
       const minus = ctl.createEl("button", { cls: "mf-step-btn", text: "−" });
       const input = ctl.createEl("input", { cls: "mf-step-val", attr: { type: "text", inputmode: "numeric" } });
       const plus = ctl.createEl("button", { cls: "mf-step-btn", text: "+" });
       if (unit) ctl.createSpan({ cls: "mf-step-unit", text: unit });
+      onEnter(input);
       const get = (): number | null => f[key];
       const set = (v: number | null): void => {
-        if (key === "farm") f.farm = v === null ? null : clamp(v, lo, hi);
+        f.auto.delete(key); // §V98 an edit drops the auto mark
+        if (key === "farm") { f.farmUnk = false; f.farm = v === null ? null : clamp(v, lo, hi); }
         else (f[key] as number) = clamp(v ?? 0, lo, hi);
         paint();
       };
-      const draw = () => {
+      redraw.push(() => {
+        const unk = key === "farm" && f.farmUnk; // §V95 a ? is a to-do box, never an error
+        input.toggleClass("q", unk);
+        input.placeholder = unk ? "?" : "";
         if (document.activeElement === input) return; // §V71 never fight the caret
         const v = get();
         input.value = v === null ? "" : String(v);
-        input.toggleClass("zero", v === null || v === 0);
-      };
-      steppers.push(draw);
+        input.toggleClass("zero", !unk && (v === null || v === 0));
+      });
       minus.onclick = () => {
         const v = get();
         if (key === "farm") return set(v === null || v - step < lo ? null : v - step);
@@ -720,68 +847,109 @@ export class MilleFeuilleView extends ItemView {
         input.value = t;
         set(t === "" ? (key === "farm" ? null : 0) : Number(t));
       };
-      input.onblur = () => draw();
+      input.onblur = () => paint();
       minus.setAttr("aria-label", `Decrease ${label}`);
       plus.setAttr("aria-label", `Increase ${label}`);
     };
+    numeric("Score", "The score column on the card.", "points", 10);
     numeric("Deaths", "Every death costs a tier.", "deaths", 1);
-    numeric("Level at Rayquaza", "Blank if you never got there.", "farm", 1);
     numeric("Damage", "In thousands.", "damage", 5, "k");
-    numeric("Points scored", "", "points", 10);
+    root.createDiv({ cls: "cn-div", text: "From the footage" });
+    numeric(`Level at ${boss}`, "Blank if you never got there.", "farm", 1);
 
-    // Rayquaza, three ways
-    const rayField = field(root, "Rayquaza");
+    // boss outcome, three ways. Tapping the value already shown confirms it. §V98
+    const rayField = root.createDiv({ cls: "cn-fld" });
+    const rayLab = rayField.createEl("label", { text: `${boss} outcome` });
+    autoMark(rayLab, "ray");
+    const rayBadge = rayLab.createSpan();
     const raySeg = rayField.createDiv({ cls: "mf-seg" });
-    const paintRay = () => {
-      raySeg.empty();
-      const modes: [RayState, string][] = [["none", "Lost it"], ["secured", "Secured"], ["stolen", "Stole it"]];
-      for (const [v, label] of modes) {
-        const b = raySeg.createEl("button", { cls: f.ray === v ? "on" : "", text: label });
-        b.onclick = () => { f.ray = v; paintRay(); paint(); };
+    const rayHint = rayField.createEl("small");
+    const rayBtns: [RayState, HTMLElement][] = ([["secured", "Secured"], ["stolen", "Stolen"], ["none", "Lost"]] as [RayState, string][])
+      .map(([v, label]) => {
+        const b = raySeg.createEl("button", { text: label });
+        b.onclick = () => { f.ray = v; f.rayCheck = false; f.auto.delete("ray"); paint(); };
+        return [v, b];
+      });
+    redraw.push(() => {
+      raySeg.toggleClass("q", f.ray === null);
+      for (const [v, b] of rayBtns) b.toggleClass("on", f.ray === v);
+      rayBadge.className = f.rayCheck ? "mf-badge stale" : "mf-badge todo";
+      rayBadge.setText(f.rayCheck ? "check" : "?");
+      rayBadge.toggle(f.rayCheck || f.ray === null);
+      rayHint.setText(
+        f.ray === null || f.rayCheck
+          ? `Check the footage, it spawns at 2:00 left.${f.rayCheck ? " Tap to confirm." : ""}`
+          : "Spawns at 2:00 left.",
+      );
+    });
+
+    // focus goal met? Never auto, so a draft always asks. §V95
+    const focField = root.createDiv({ cls: "cn-fld" });
+    focField.createEl("label", { text: "Focus goal met?" });
+    const focSeg = focField.createDiv({ cls: "mf-seg" });
+    const focBtns: [boolean, HTMLElement][] = ([[false, "No"], [true, "Yes"]] as [boolean, string][]).map(([v, label]) => {
+      const b = focSeg.createEl("button", { text: label });
+      b.onclick = () => { f.focus = v; paint(); };
+      return [v, b];
+    });
+    focField.createEl("small", { text: session?.focus ? session.focus : "The goal you set for this session." });
+    redraw.push(() => {
+      focSeg.toggleClass("q", f.focus === null);
+      for (const [v, b] of focBtns) b.toggleClass("on", f.focus === v);
+    });
+
+    const saveRow = async (): Promise<void> => {
+      if (!review) {
+        const focus = g.promptFocus && session?.focus === undefined ? this.focusDraft.trim() : undefined;
+        await p.logMatch({ ...matchOf(f, n), mon: f.mon.trim() || "Unknown" }, focus);
+        // §V72 the screen stays open with clear fields, ready for the next match.
+        this.matchForm = blankMatch();
+        this.focusDraft = "";
+        this.render();
+        return;
       }
-    };
-    paintRay();
-
-    // focus goal met?
-    const tog = root.createDiv({ cls: "mf-tog" });
-    const lab = tog.createDiv({ cls: "mf-tog-lab" });
-    lab.createSpan({ text: "Focus goal met?" });
-    lab.createEl("small", { text: session?.focus ? session.focus : "The goal you set for this session." });
-    const sw = tog.createEl("button", { cls: "mf-switch" + (f.focus ? " on" : "") });
-    sw.onclick = () => { f.focus = !f.focus; sw.toggleClass("on", f.focus); paint(); };
-
-    // thresholds that passed
-    const firedLab = root.createDiv({ cls: "mf-fired-lab", text: "What scored" });
-    const fired = root.createDiv({ cls: "mf-fired" });
-    firedLab.hide();
-
-    const foot = root.createDiv({ cls: "mf-form-foot" });
-    const cancel = foot.createEl("button", { cls: "mf-btn btn-ghost", text: "Cancel" });
-    cancel.onclick = () => { this.screen = "home"; this.render(); }; // §V72
-    const save = foot.createEl("button", { cls: "mf-btn btn-primary", text: "Save match" });
-    save.onclick = async () => {
-      save.disabled = true;
-      const focus = g.promptFocus && session?.focus === undefined ? this.focusDraft.trim() : undefined;
-      await p.logMatch({ n, mon: f.mon.trim() || "Unknown", deaths: f.deaths, farm: f.farm, damage: f.damage, points: f.points, ray: f.ray, focus: f.focus }, focus);
-      // §V72 the screen stays open with clear fields, ready for the next match.
-      this.matchForm = blankMatch();
-      this.focusDraft = "";
+      // §V100 write this row back, then let `reviewed` catch up past every row she has saved in a row
+      this.savedRows.add(idx);
+      let r = session!.reviewed ?? 0;
+      while (this.savedRows.has(r)) r++;
+      const focus = g.promptFocus && session!.focus === undefined && this.focusDraft.trim() ? this.focusDraft.trim() : undefined;
+      const ok = await p.saveDraftRow(id, idx, { ...matchOf(f, n), mon: f.mon.trim() || "Unknown" }, r, focus);
+      const after = p.sessionOf(id);
+      if (!ok || !after) { this.screen = "home"; this.render(); return; }
+      this.goDraftRow(after, Math.min(idx + 1, after.matches.length - 1));
       this.render();
     };
 
+    const foot = root.createDiv({ cls: "mf-form-foot" });
+    if (review) {
+      foot.addClass("cn-nav");
+      const prev = foot.createEl("button", { cls: "mf-btn btn-ghost", text: "‹ Prev" });
+      prev.disabled = idx === 0;
+      prev.onclick = () => { this.goDraftRow(session!, idx - 1); this.render(); };
+      const next = foot.createEl("button", { cls: "mf-btn btn-primary", text: idx === total - 1 ? "Save match" : "Save & next ›" });
+      next.onclick = () => { next.disabled = true; void saveRow(); };
+      root.createDiv({ cls: "mf-gm-note cn-enter", text: "Enter saves and moves on." });
+    } else {
+      const cancel = foot.createEl("button", { cls: "mf-btn btn-ghost", text: "Cancel" });
+      cancel.onclick = () => { this.screen = "home"; this.render(); }; // §V72
+      const save = foot.createEl("button", { cls: "mf-btn btn-primary", text: "Save match" });
+      save.onclick = () => { save.disabled = true; void saveRow(); };
+    }
+
     const paint = (): void => {
-      const m: Match = { n, mon: f.mon, deaths: f.deaths, farm: f.farm, damage: f.damage, points: f.points, ray: f.ray, focus: f.focus };
-      const { score, hits } = scoreOf(m, ts);
+      const m = matchOf(f, n);
+      const { score, hits } = scoreOf(m, ts); // §V95 an unknown holds a neutral value, it never scores
       const chips = chipsOf(score, bs);
       scoreV.setText(String(score));
+      pointsL.setText(openOf(m) ? "points so far" : "points");
       chipV.setText(String(chips));
       pipWrap.empty();
       pips(pipWrap, chips, cap);
       fired.empty();
       firedLab.toggle(hits.length > 0);
       if (!hits.length) fired.createSpan({ cls: "mf-fired-none", text: "Nothing yet. A blank match still counts as played." });
-      else for (const h of hits) fired.createSpan({ cls: "mf-fired-tag", text: thLabel(h) });
-      for (const draw of steppers) draw();
+      else for (const h of hits) fired.createSpan({ cls: "mf-fired-tag", text: thLabel(h, boss) });
+      for (const r of redraw) r();
     };
     paint();
   }

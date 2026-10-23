@@ -276,3 +276,41 @@
 .mf-fired-none { font-size: 10.5px; color: var(--text-muted); }
 .mf-hint { display: block; font-size: 10.5px; color: var(--text-muted); margin-top: 4px; }
 .mf-dsl-count { font-family: var(--mf-mono); font-size: 11px; color: var(--text-muted); margin-top: 4px; }
+
+/* ---- draft review: one match at a time (§V98). Copied from .scratch/gaming-prefill/input-ui-sketch.html, direction C ---- */
+/* auto mark + to-do (?) + check. A ? is a dashed to-do box, never an error colour. */
+.au { font: 700 8.5px/1 var(--mf-mono); font-style: normal; letter-spacing: .05em; text-transform: uppercase; color: var(--text-muted); border: 1px solid var(--background-modifier-border); border-radius: 3px; padding: 1px 3px; margin-left: 5px; vertical-align: 1px; }
+input.q, .mf-seg.q button:not(.on) { border-style: dashed; border-color: var(--mf-chip); }
+input.q { background: color-mix(in srgb, var(--mf-chip) 9%, var(--background-modifier-form-field)); color: var(--mf-chip); font-weight: 700; }
+input.q::placeholder { color: var(--mf-chip); opacity: 1; font-weight: 700; }
+.mf-badge.stale { background: color-mix(in srgb, var(--mf-stale) 16%, transparent); color: var(--mf-stale); }
+.mf-badge.todo { background: color-mix(in srgb, var(--mf-chip) 14%, transparent); color: var(--mf-chip); border: 1px dashed var(--mf-chip); }
+.mf-badge.done { background: color-mix(in srgb, var(--mf-claimed) 16%, transparent); color: var(--mf-claimed); }
+.mf-gm-row.draft { opacity: .6; font-style: italic; }
+
+/* progress strip */
+.cn-strip { display: flex; gap: 2px; margin: 0 -4px 6px; }
+.cn-dot { flex: 1; height: 32px; cursor: pointer; background: transparent; border: none; box-shadow: none; padding: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--text-muted); font: 600 9px var(--mf-mono); }
+.cn-dot i { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--background-modifier-border); }
+.cn-dot.done i { background: var(--mf-claimed); border-color: var(--mf-claimed); }
+.cn-dot.open i { border: 2px dashed var(--mf-chip); }
+.cn-dot.cur { color: var(--text-normal); }
+.cn-dot.cur i { box-shadow: 0 0 0 3px color-mix(in srgb, var(--interactive-accent) 40%, transparent); }
+.cn-dot:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 2px; }
+.cn-ttl { display: flex; align-items: center; gap: 8px; margin: 8px 0 10px; font-size: 14px; }
+.cn-div { display: flex; align-items: center; gap: 8px; margin: 12px 0 6px; font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--text-muted); }
+.cn-div::before, .cn-div::after { content: ""; height: 1px; flex: 1; background: var(--background-modifier-border); }
+.cn-div::before { flex: 0 0 8px; }
+
+/* fields in end-card order */
+.cn-fld { margin-bottom: 8px; min-width: 0; }
+.cn-fld > label { display: block; font-size: 12.5px; font-weight: 600; margin-bottom: 5px; }
+.cn-fld input.cn-mon { box-sizing: border-box; min-width: 0; width: 100%; font: inherit; font-size: 13px; padding: 8px 10px; border-radius: 7px; background: var(--background-modifier-form-field); color: var(--text-normal); border: 1px solid var(--background-modifier-border); }
+.cn-fld input.cn-mon:focus { outline: none; border-color: var(--interactive-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--interactive-accent) 22%, transparent); }
+.cn-fld .mf-seg button { min-height: 40px; }
+.cn-fld .mf-mons { margin: 7px 0 0; }
+.cn-fld small { display: block; font-size: 10.5px; color: var(--text-muted); margin-top: 5px; }
+.cn-fld > label .mf-badge { margin-left: 5px; }
+.cn-nav { margin-top: 12px; }
+.cn-nav .mf-btn { min-height: 42px; }
+.cn-enter { text-align: center; }
