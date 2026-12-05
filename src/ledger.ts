@@ -99,63 +99,56 @@ export function migrateHabitKeys(entries: LedgerEntry[]): LedgerEntry[] {
 }
 
 /**
- * Collapse duplicate credit rows to one per key. A credit key is unique by construction - task
- * path + `✅date`, or `id·tier·doneDate` - and V32 keeps a reversed key reversed rather than
- * re-crediting it, so a second credit row for a key is always replication noise, whichever device
- * wrote it. Under LiveSync the two files race: hydra can receive the task file before strayfe's
+ * Drop duplicate credit rows with a lifecycle fold over the V89 canonical order. Per key: a credit
+ * while the key is not live is kept and makes it live; a credit while it is live is replication
+ * noise and is dropped; a reversal while it is live makes it not live. Reversal rows are never
+ * dropped. Under LiveSync the two files race: hydra can receive the task file before strayfe's
  * ledger file, so `isCredited` is legitimately false at write time and no write-side guard closes
- * the window. First row in canonical order wins, which is the same row on every device (V89).
+ * the window. A credit after a reversal is a real re-tick (V14) and survives. The canonical order
+ * is the same on every device, so every device keeps the same rows. Ceiling: a stale LiveSync
+ * credit that sorts after the other device's reversal reads as a re-credit - no worse than a
+ * manual re-tick.
  *
  * `spend`, `claim` and gacha rows are NOT deduped: repeatable events with no key - five identical
- * purchases in a day are five real purchases. Reversals match `reversalOf` against the key, not a
- * row, so collapsing duplicates leaves `isCredited` correct. §V90
+ * purchases in a day are five real purchases. §V90
  */
 export function dedupeCredits(entries: LedgerEntry[]): LedgerEntry[] {
-  const seen = new Set<string>();
-  const out: LedgerEntry[] = [];
-  for (const e of entries) {
+  return entries.filter(dedupeFold());
+}
+
+/** Stateful keep/drop predicate for one walk in canonical order - the one rule every dedupe caller shares. §V90 */
+function dedupeFold(): (e: LedgerEntry) => boolean {
+  const live = new Set<string>();
+  return (e) => {
     if (e.kind === "credit") {
-      if (seen.has(e.key)) continue;
-      seen.add(e.key);
-    }
-    out.push(e);
-  }
-  return out;
+      if (live.has(e.key)) return false;
+      live.add(e.key);
+    } else if (e.kind === "reversal") live.delete(e.reversalOf);
+    return true;
+  };
 }
 
 /** Months whose ledger files actually hold a duplicate credit row - the only ones worth a prune pass. §V93 */
 export function duplicateCreditMonths(entries: LedgerEntry[]): string[] {
-  const seen = new Set<string>();
+  const keep = dedupeFold();
   const months = new Set<string>();
-  for (const e of entries) {
-    if (e.kind !== "credit") continue;
-    if (seen.has(e.key)) months.add(e.date.slice(0, 7));
-    else seen.add(e.key);
-  }
+  for (const e of entries) if (!keep(e)) months.add(e.date.slice(0, 7));
   return [...months].sort();
 }
 
 /**
  * Per-file view of the same rule: walk the files in canonical order and keep, in each, only the
- * credit rows that win their key. Feeding the result back to disk turns the read-time dedupe into
- * an on-disk prune - each device rewrites only the losers in its OWN lane (§V87), so a device
- * never writes another device's file and the duplicates clear once both have run. §V93
+ * rows the fold keeps. Feeding the result back to disk turns the read-time dedupe into an on-disk
+ * prune - each device rewrites only the losers in its OWN lane (§V87), so a device never writes
+ * another device's file and the duplicates clear once both have run. Fed one month, the fold
+ * starts with no key live, so it can only keep more than the whole-ledger fold - it never deletes
+ * a row the read-time dedupe keeps. §V93
  */
 export function dedupeCreditsByFile<T extends { path: string; rows: LedgerEntry[] }>(
   files: T[],
 ): { path: string; rows: LedgerEntry[] }[] {
-  const seen = new Set<string>();
-  return files.map((f) => {
-    const rows: LedgerEntry[] = [];
-    for (const e of f.rows) {
-      if (e.kind === "credit") {
-        if (seen.has(e.key)) continue;
-        seen.add(e.key);
-      }
-      rows.push(e);
-    }
-    return { path: f.path, rows };
-  });
+  const keep = dedupeFold();
+  return files.map((f) => ({ path: f.path, rows: f.rows.filter(keep) }));
 }
 
 /** Split a batch of entries into one bucket per ledger month file, insertion order kept. §V20 */

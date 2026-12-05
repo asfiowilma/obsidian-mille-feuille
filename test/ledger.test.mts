@@ -259,3 +259,45 @@ test("duplicateCreditMonths lists only months that really hold a dupe (V93)", ()
   assert.deepEqual(duplicateCreditMonths(rows), ["2026-09"]);
   assert.deepEqual(duplicateCreditMonths(dedupeCredits(rows)), [], "nothing left to prune after a prune");
 });
+
+// ---- issue 06: lifecycle fold (V14, V90) ----
+
+const K = "task:Daily Logs/2026-09-23, Wednesday.md:test";
+const untick = (date = "2026-09-23"): ReversalEntry => ({ kind: "reversal", date, reversalOf: K, chips: -10 });
+const retick = [credit(K, 10, { date: "2026-09-23" }), untick(), credit(K, 10, { date: "2026-09-23" })];
+
+test("issue 06 AC1: credit, reversal, credit → live after reload, balance has the re-credit (V14,V90)", () => {
+  const out = dedupeCredits(retick);
+  assert.deepEqual(out, retick, "the re-credit after a reversal is real, not noise");
+  assert.equal(isCredited(out, K), true);
+  assert.equal(balance(out), 10);
+  assert.deepEqual(duplicateCreditMonths(retick), [], "no dup to report");
+});
+
+test("issue 06 AC2: credit, credit (LiveSync dup) → one survives (V90)", () => {
+  const rows = [credit(K, 10), credit(K, 10, { date: "2026-09-24" })];
+  assert.deepEqual(dedupeCredits(rows), [rows[0]]);
+  assert.equal(balance(dedupeCredits(rows)), 10);
+});
+
+test("issue 06 AC3: credit, reversal, credit, credit → 3 rows survive, key live (V90)", () => {
+  const rows = [...retick, credit(K, 10, { date: "2026-09-24" })];
+  const out = dedupeCredits(rows);
+  assert.deepEqual(out, retick, "only the dup of the live re-credit drops");
+  assert.equal(isCredited(out, K), true);
+  assert.equal(balance(out), 10);
+  assert.deepEqual(duplicateCreditMonths(rows), ["2026-09"]);
+});
+
+test("issue 06 AC4: prune keeps a re-credit, still deletes a dup (V93)", () => {
+  const reticked = [
+    { path: "mf/ledger/2026-09.hydra.md", rows: [retick[0], retick[1]] },
+    { path: "mf/ledger/2026-09.strayfe.md", rows: [retick[2]] },
+  ];
+  assert.deepEqual(dedupeCreditsByFile(reticked), reticked, "prune on (1) deletes nothing");
+  const duped = [
+    { path: "mf/ledger/2026-09.hydra.md", rows: [credit(K, 10)] },
+    { path: "mf/ledger/2026-09.strayfe.md", rows: [credit(K, 10, { date: "2026-09-24" })] },
+  ];
+  assert.deepEqual(dedupeCreditsByFile(duped).map((f) => f.rows.length), [1, 0], "prune on (2) deletes the dup");
+});
