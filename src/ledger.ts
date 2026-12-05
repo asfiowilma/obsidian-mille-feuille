@@ -35,14 +35,66 @@ export interface ClaimEntry {
   reward: string;
   // §V49: no `source` — gacha origin proof lives on the grant marker, not the claim.
 }
-export type LedgerEntry = CreditEntry | ReversalEntry | SpendEntry | ClaimEntry;
+// ---- shard gacha v2 (§V102-§V111). None of these is a `credit`, so earn stats stay clean (§V115).
+export type RollOutcome = "infinite" | "finite" | "chips3" | "chips5" | "chips10" | "nothing";
+export type ShardType = "infinite" | "finite";
 
-/** Balance = sum of chips over credit + reversal + spend entries. §V6,§V35 (spend counts e.chips ?? 0). */
+/** §V102 one pull earned by the credit `key`. Deduped by key like a credit (§H9). */
+export interface PullEarnEntry {
+  kind: "pull-earn";
+  date: string;
+  key: string;
+}
+/** §V103 the earn of credit `reversalOf` undone. */
+export interface PullReverseEntry {
+  kind: "pull-reverse";
+  date: string;
+  reversalOf: string;
+}
+/** §V105 pulls bought with chips, one row per purchase. */
+export interface PullBuyEntry {
+  kind: "pull-buy";
+  date: string;
+  qty: number;
+  chips: number; // −price
+}
+/** §V108 one roll. `chips` only on a chip outcome; `reward` only on an infinite shard. */
+export interface RollEntry {
+  kind: "roll";
+  date: string;
+  outcome: RollOutcome;
+  chips?: number;
+  reward?: string;
+  pity?: true;
+}
+/** §V108 shards a roll granted. `qty` is 1, or `pityFinite` on a pity. */
+export interface ShardGrantEntry {
+  kind: "shard-grant";
+  date: string;
+  type: ShardType;
+  reward?: string; // infinite only
+  reason: "roll" | "pity";
+  qty: number;
+}
+/** §V110,§V111 shards spent on a redeem. `chips` = −c on a finite redeem, absent on infinite. */
+export interface ShardSpendEntry {
+  kind: "shard-spend";
+  date: string;
+  type: ShardType;
+  reward: string;
+  qty: number;
+  chips?: number;
+}
+export type GachaEntry = PullEarnEntry | PullReverseEntry | PullBuyEntry | RollEntry | ShardGrantEntry | ShardSpendEntry;
+
+export type LedgerEntry = CreditEntry | ReversalEntry | SpendEntry | ClaimEntry | GachaEntry;
+
+/** Balance = sum of chips over every row that carries them. §V6,§V35,§V109 (absent chips count 0). */
 export function balance(entries: LedgerEntry[]): number {
   let b = 0;
   for (const e of entries) {
-    if (e.kind === "credit" || e.kind === "reversal") b += e.chips;
-    else if (e.kind === "spend") b += e.chips ?? 0; // pre-fix spend has no chips → 0
+    if (e.kind === "credit" || e.kind === "reversal" || e.kind === "pull-buy") b += e.chips;
+    else if (e.kind === "spend" || e.kind === "roll" || e.kind === "shard-spend") b += e.chips ?? 0; // pre-fix spend has no chips → 0
   }
   return b;
 }
@@ -109,21 +161,25 @@ export function migrateHabitKeys(entries: LedgerEntry[]): LedgerEntry[] {
  * credit that sorts after the other device's reversal reads as a re-credit - no worse than a
  * manual re-tick.
  *
- * `spend`, `claim` and gacha rows are NOT deduped: repeatable events with no key - five identical
- * purchases in a day are five real purchases. §V90
+ * `spend`, `claim` and the other gacha rows are NOT deduped: repeatable events with no key - five
+ * identical purchases in a day are five real purchases. §V90
+ *
+ * `pull-earn` / `pull-reverse` fold the same way, in their own key space. §H9
  */
 export function dedupeCredits(entries: LedgerEntry[]): LedgerEntry[] {
   return entries.filter(dedupeFold());
 }
 
-/** Stateful keep/drop predicate for one walk in canonical order - the one rule every dedupe caller shares. §V90 */
+/** Stateful keep/drop predicate for one walk in canonical order - the one rule every dedupe caller shares. §V90,§H9 */
 function dedupeFold(): (e: LedgerEntry) => boolean {
   const live = new Set<string>();
   return (e) => {
-    if (e.kind === "credit") {
-      if (live.has(e.key)) return false;
-      live.add(e.key);
-    } else if (e.kind === "reversal") live.delete(e.reversalOf);
+    if (e.kind === "credit" || e.kind === "pull-earn") {
+      const k = `${e.kind}\u0000${e.key}`;
+      if (live.has(k)) return false;
+      live.add(k);
+    } else if (e.kind === "reversal") live.delete(`credit\u0000${e.reversalOf}`);
+    else if (e.kind === "pull-reverse") live.delete(`pull-earn\u0000${e.reversalOf}`);
     return true;
   };
 }
@@ -174,6 +230,13 @@ export interface MonthlyAggregate {
   gachaRolls: number; // §V41 spend, subtype gacha, reward absent
   gachaRebated: number; // §V41 total chips rebate results returned
   gachaClaims: number; // §V41 free rewards won (grant markers) — separate from paid `claimed`
+  // §V113 shard gacha v2. Never part of `purchased`, `chipsBySource` or `critCount`.
+  pullsEarned: number; // pull-earn rows
+  pullsBought: number; // Σ pull-buy qty
+  rolls: number; // roll rows
+  rollChips: number; // Σ chips the rolls paid out
+  finiteShardsGranted: number; // Σ finite shard-grant qty
+  infiniteShardsGranted: number; // Σ infinite shard-grant qty
 }
 
 /**
@@ -211,6 +274,7 @@ export function aggregate(entries: LedgerEntry[], month: string): MonthlyAggrega
   const chipsBySource: Record<string, number> = {};
   let critCount = 0, purchased = 0, claimed = 0, reversals = 0;
   let gachaRolls = 0, gachaRebated = 0, gachaClaims = 0;
+  let pullsEarned = 0, pullsBought = 0, rolls = 0, rollChips = 0, finiteShardsGranted = 0, infiniteShardsGranted = 0;
   for (const e of inMonth) {
     switch (e.kind) {
       case "credit": {
@@ -233,7 +297,17 @@ export function aggregate(entries: LedgerEntry[], month: string): MonthlyAggrega
         } else purchased++;
         break;
       case "claim": claimed++; break;
+      case "pull-earn": pullsEarned++; break;
+      case "pull-buy": pullsBought += e.qty; break;
+      case "roll": rolls++; rollChips += e.chips ?? 0; break;
+      case "shard-grant":
+        if (e.type === "finite") finiteShardsGranted += e.qty;
+        else infiniteShardsGranted += e.qty;
+        break;
     }
   }
-  return { month, chipsByTier, chipsBySource, critCount, purchased, claimed, reversals, gachaRolls, gachaRebated, gachaClaims };
+  return {
+    month, chipsByTier, chipsBySource, critCount, purchased, claimed, reversals, gachaRolls, gachaRebated, gachaClaims,
+    pullsEarned, pullsBought, rolls, rollChips, finiteShardsGranted, infiniteShardsGranted,
+  };
 }

@@ -30,10 +30,10 @@ function cells(row: string): string[] {
 
 const num = (v: string): number | undefined => (v === "" ? undefined : Number(v));
 
-/** `k=v k=v` extras for the fields that only some spend rows carry. */
-function noteOf(e: Record<string, unknown>): string {
+/** `k=v k=v` extras for the fields that only some rows carry. */
+function noteOf(e: Record<string, unknown>, keys = ["price", "subtype", "outcome", "value"]): string {
   const out: string[] = [];
-  for (const k of ["price", "subtype", "outcome", "value"]) {
+  for (const k of keys) {
     if (e[k] !== undefined) out.push(`${k}=${String(e[k])}`);
   }
   return out.join(" ");
@@ -74,6 +74,21 @@ function rowOf(e: Record<string, unknown>): string {
     case "claim":
       c.ref = String(e.reward);
       break;
+    // §V102-§V111 shard gacha rows. `ref` = credit key or reward, extras in `note`.
+    case "pull-earn":
+      c.ref = String(e.key);
+      break;
+    case "pull-reverse":
+      c.ref = String(e.reversalOf);
+      break;
+    case "pull-buy":
+    case "roll":
+    case "shard-grant":
+    case "shard-spend":
+      if (e.reward !== undefined) c.ref = String(e.reward);
+      if (e.chips !== undefined) c.chips = String(e.chips);
+      c.note = noteOf(e, ["qty", "outcome", "pity", "type", "reason"]);
+      break;
   }
   return `| ${COLUMNS.map((k) => esc(c[k])).join(" | ")} |`;
 }
@@ -102,6 +117,25 @@ function entryOf(c: Record<string, string>): unknown | null {
     }
     case "claim":
       return { kind: "claim", date, reward: c.ref };
+    case "pull-earn":
+      return { kind: "pull-earn", date, key: c.ref };
+    case "pull-reverse":
+      return { kind: "pull-reverse", date, reversalOf: c.ref };
+    case "pull-buy":
+    case "roll":
+    case "shard-grant":
+    case "shard-spend": {
+      const n = parseNote(c.note);
+      const e: Record<string, unknown> = { kind: c.kind, date };
+      if (n.qty !== undefined) e.qty = Number(n.qty);
+      if (n.outcome !== undefined) e.outcome = n.outcome;
+      if (n.type !== undefined) e.type = n.type;
+      if (n.reason !== undefined) e.reason = n.reason;
+      if (c.ref !== "") e.reward = c.ref;
+      if (c.chips !== "") e.chips = Number(c.chips);
+      if (n.pity === "true") e.pity = true;
+      return e;
+    }
     default:
       return null; // unknown kind - keep the line out of the balance rather than guess
   }

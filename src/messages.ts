@@ -15,6 +15,7 @@ export interface Messages {
   firstChip: string;
   monthly: string;
   critStreak: string; // count>=3; count==2 special-cased to "Double crit! 🔥"
+  redeem: string; // §V110,§V111 shard redeem
   claim: string[]; // random pick
 }
 
@@ -32,6 +33,7 @@ export const DEFAULT_MESSAGES: Messages = {
   firstChip: "First chips minted, the bakery opens 🥐",
   monthly: "Monthly review ready, {{chips}}🪙 earned this month",
   critStreak: "Crit streak x{{count}}! 🔥",
+  redeem: "Redeemed {{name}} with {{shards}}🧩, it's waiting to claim",
   claim: [
     "{{name}} claimed, enjoy it you earned this 🍰",
     "{{name}} claimed, go treat yourself ✨",

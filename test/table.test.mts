@@ -11,6 +11,17 @@ const rows = [
   { kind: "spend", date: "2026-08-18", subtype: "gacha", outcome: "rebate_small", value: 3, chips: -2 },
   { kind: "spend", date: "2026-08-18", reward: "boba", price: 0, subtype: "gacha", outcome: "free_reward" },
   { kind: "claim", date: "2026-08-18", reward: "boba" },
+  // §V102-§V111 shard gacha rows
+  { kind: "pull-earn", date: "2026-08-18", key: "task:Daily.md:write spec" },
+  { kind: "pull-reverse", date: "2026-08-18", reversalOf: "task:Daily.md:write spec" },
+  { kind: "pull-buy", date: "2026-08-18", qty: 10, chips: -45 },
+  { kind: "roll", date: "2026-08-18", outcome: "chips5", chips: 5 },
+  { kind: "roll", date: "2026-08-18", outcome: "infinite", reward: "Anime binge" },
+  { kind: "roll", date: "2026-08-18", outcome: "finite", pity: true },
+  { kind: "shard-grant", date: "2026-08-18", type: "infinite", reward: "Anime binge", reason: "roll", qty: 1 },
+  { kind: "shard-grant", date: "2026-08-18", type: "finite", reason: "pity", qty: 1 },
+  { kind: "shard-spend", date: "2026-08-18", type: "infinite", reward: "Anime binge", qty: 8 },
+  { kind: "shard-spend", date: "2026-08-18", type: "finite", reward: "boba", qty: 1, chips: 0 },
 ];
 
 test("table round-trips every entry kind, absent fields staying absent", () => {

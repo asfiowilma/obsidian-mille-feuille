@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   deriveState, canBuy, purchase, claim, isSoldOut, isStale, remaining, slug,
-  grantFree, isSingleEmoji, type Reward,
+  grantFree, isSingleEmoji, shardCostOf, type Reward,
 } from "../src/rewards.js";
 
 const mk = (over: Partial<Reward> = {}): Reward => ({
@@ -74,6 +74,12 @@ test("grantFree grants at no cost, checks capacity only (V50)", () => {
 test("isSingleEmoji: one grapheme incl ZWJ/flag/skin-tone; rejects text & multi (V53)", () => {
   for (const ok of ["😀", "👨‍👩‍👧", "🇮🇩", "👍🏽", "1️⃣"]) assert.equal(isSingleEmoji(ok), true, ok);
   for (const bad of ["", "ab", "😀😀", "A", "5"]) assert.equal(isSingleEmoji(bad), false, JSON.stringify(bad));
+});
+
+test("shardCostOf: reward's own shardCost, else its price, never below 1 (H5)", () => {
+  assert.equal(shardCostOf(mk({ servings: -1, price: 30 })), 30);
+  assert.equal(shardCostOf(mk({ servings: -1, price: 30, shardCost: 12 })), 12);
+  assert.equal(shardCostOf(mk({ servings: -1, price: 0 })), 1);
 });
 
 test("slug from name (V23)", () => {

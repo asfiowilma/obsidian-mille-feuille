@@ -216,6 +216,7 @@ test("collapseByMonth: one row per month, first wins, sorted by month (V91)", ()
   const agg = (month: string, critCount: number): MonthlyAggregate => ({
     month, chipsByTier: {}, chipsBySource: {}, critCount,
     purchased: 0, claimed: 0, reversals: 0, gachaRolls: 0, gachaRebated: 0, gachaClaims: 0,
+    pullsEarned: 0, pullsBought: 0, rolls: 0, rollChips: 0, finiteShardsGranted: 0, infiniteShardsGranted: 0,
   });
   // union order = file path order: legacy aggregates.md, then hydra's, then strayfe's
   const out = collapseByMonth([agg("2026-08", 3), agg("2026-09", 7), agg("2026-08", 9), agg("2026-07", 1)]);
@@ -300,4 +301,59 @@ test("issue 06 AC4: prune keeps a re-credit, still deletes a dup (V93)", () => {
     { path: "mf/ledger/2026-09.strayfe.md", rows: [credit(K, 10, { date: "2026-09-24" })] },
   ];
   assert.deepEqual(dedupeCreditsByFile(duped).map((f) => f.rows.length), [1, 0], "prune on (2) deletes the dup");
+});
+
+// ---- shard gacha v2 ----
+
+test("balance sums chips on roll, pull-buy and shard-spend rows (V109)", () => {
+  const e: LedgerEntry[] = [
+    credit("a", 60),
+    { kind: "pull-buy", date: "2026-12-05", qty: 10, chips: -45 },
+    { kind: "pull-earn", date: "2026-12-05", key: "a" },
+    { kind: "roll", date: "2026-12-05", outcome: "chips5", chips: 5 },
+    { kind: "roll", date: "2026-12-05", outcome: "nothing" },
+    { kind: "shard-grant", date: "2026-12-05", type: "finite", reason: "roll", qty: 1 },
+    { kind: "shard-spend", date: "2026-12-05", type: "finite", reward: "Book", qty: 1, chips: -10 },
+    { kind: "shard-spend", date: "2026-12-05", type: "infinite", reward: "Anime", qty: 8 },
+  ];
+  assert.equal(balance(e), 60 - 45 + 5 - 10);
+});
+
+test("dedupeCredits collapses pull-earn by key, keeps every other gacha row (H9)", () => {
+  const earn: LedgerEntry = { kind: "pull-earn", date: "2026-12-05", key: "task:a" };
+  const buy: LedgerEntry = { kind: "pull-buy", date: "2026-12-05", qty: 1, chips: -5 };
+  const roll: LedgerEntry = { kind: "roll", date: "2026-12-05", outcome: "nothing" };
+  const rows = [credit("task:a", 5), earn, { ...earn, date: "2026-12-06" }, buy, buy, roll, roll];
+  const out = dedupeCredits(rows);
+  assert.deepEqual(out.map((e) => e.kind), ["credit", "pull-earn", "pull-buy", "pull-buy", "roll", "roll"],
+    "an earn shares the credit's key but lives in its own key space; only the 2nd earn drops");
+  assert.deepEqual(duplicateCreditMonths(rows), ["2026-12"]);
+});
+
+test("aggregate counts v2 gacha in its own fields, never purchased/chipsBySource/critCount (V113)", () => {
+  const e: LedgerEntry[] = [
+    credit("a", 5, { date: "2026-12-05" }),
+    { kind: "pull-earn", date: "2026-12-05", key: "a" },
+    { kind: "pull-earn", date: "2026-12-05", key: "b" },
+    { kind: "pull-buy", date: "2026-12-05", qty: 10, chips: -45 },
+    { kind: "pull-buy", date: "2026-12-05", qty: 1, chips: -5 },
+    { kind: "roll", date: "2026-12-05", outcome: "chips10", chips: 10 },
+    { kind: "roll", date: "2026-12-05", outcome: "chips3", chips: 3 },
+    { kind: "roll", date: "2026-12-05", outcome: "infinite", reward: "Anime" },
+    { kind: "shard-grant", date: "2026-12-05", type: "infinite", reward: "Anime", reason: "roll", qty: 1 },
+    { kind: "roll", date: "2026-12-05", outcome: "finite", pity: true },
+    { kind: "shard-grant", date: "2026-12-05", type: "finite", reason: "pity", qty: 2 },
+    { kind: "shard-spend", date: "2026-12-05", type: "finite", reward: "Book", qty: 2, chips: -5 },
+  ];
+  const a = aggregate(e, "2026-12");
+  assert.equal(a.pullsEarned, 2);
+  assert.equal(a.pullsBought, 11);
+  assert.equal(a.rolls, 4);
+  assert.equal(a.rollChips, 13);
+  assert.equal(a.finiteShardsGranted, 2);
+  assert.equal(a.infiniteShardsGranted, 1);
+  assert.equal(a.purchased, 0);
+  assert.deepEqual(a.chipsBySource, { task: 5 }, "roll chips are not earnings");
+  assert.equal(a.critCount, 0);
+  assert.equal(a.gachaRolls, 0, "legacy counter untouched");
 });

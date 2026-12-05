@@ -16,6 +16,12 @@ export interface Reward {
   thumbnail?: string; // optional image URL shown on cards
   desc?: string; // §V52 optional ≤280 chars, top-level for Dataview
   emoji?: string; // §V52 optional single emoji grapheme
+  shardCost?: number; // §H5 infinite shards to redeem, integer ≥ 1; absent = price
+}
+
+/** §V110,H5 shards an infinite reward costs: own shardCost, else its price (1 shard = 1 chip), never below 1. */
+export function shardCostOf(r: Reward): number {
+  return Math.max(1, r.shardCost ?? r.price);
 }
 
 export function openCount(r: Reward): number {

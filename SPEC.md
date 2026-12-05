@@ -67,8 +67,9 @@ purchaseUrl: https://…  # OPTIONAL — only when isPurchasable: true (V25)
 - **ledger** entries (source of truth for balance & aggregates):
   - credit: `{date, source, key, base, crit, chips, tier}` — source ∈ {task,subtask,milestone,habit}; key=`(id,✅date)` for habits; tier=milestone tag|habit tier.
   - reversal: `{date, reversalOf: key, chips: -N}`.
-  - spend: `{date, reward, price}` — see §I.gacha for signed `chips` + gacha fields (V35,V40).
-  - claim: `{date, reward}` — no chip movement, feeds aggregates. ⊥ `source` field (gacha proof on grant marker, not claim).
+  - spend: `{date, reward, price}` — see §I.gacha for signed `chips`; v0.5 gacha fields (V35,V40) read-only history.
+  - claim: `{date, reward}` — no chip movement, feeds aggregates. ⊥ `source` field.
+  - pull-earn | pull-reverse | pull-buy | roll | shard-grant | shard-spend — shard gacha v2, see §I.gacha (V102–V111).
 - **mochi bridge**: line `- [x] <id> · <tier> ✅ <date>` under `## Tasks`. Read by §I scan, no API/event/marker.
 - **file layout** (base folder configurable in settings, default `mille-feuille`; filenames & structure fixed):
   - `<base>/wallet.md` — frontmatter `balance` (cached sum of ledger).
@@ -76,36 +77,70 @@ purchaseUrl: https://…  # OPTIONAL — only when isPurchasable: true (V25)
   - `<base>/aggregates.<device>.md` — permanent monthly aggregate record, 1 row/month/device (§V91). Reads union `aggregates*.md` at the base root and collapse to 1 row/month; legacy unsuffixed `aggregates.md` still counts.
   - `<base>/rewards/<name>.md` — one note/reward (§I reward note shape).
 
-### §I additions — gacha + reward metadata (v0.5, from design-spec shop-gacha)
+### §I.gacha — shard gacha v2 (v0.10, from PRD Shard Gacha v2; replaces the v0.5 chip-paid gacha)
+
+Tasks earn pulls, a pull rolls the table, shards redeem rewards. Engine pure ∈ `gacha.ts`, `Rng` injected.
 
 ```yaml
-# config: top-level gacha key (⊥ inside economy — keeps gacha economy separate from earn)
+# config: top-level gacha key (⊥ inside economy — keeps gacha economy separate from earn). Exactly these keys (V114).
 gacha:
-  enabled: false          # default off. off → hide all gacha UI + config
-  cost: 5                 # chips per roll
-  maxRollsPerDay: 5       # SPEC ADDITION (not in PRD). 0 = no limit
-  jackpotPopupMs: 3000    # free-reward celebration on-screen time
-  outcomes:               # weighted table. p = weight / sum(weights)
-    - { type: nothing,       weight: 50 }
-    - { type: rebate_small,  weight: 30, value: 2 }   # value = chips returned
-    - { type: rebate_big,    weight: 15, value: 8 }   # value may exceed cost (design B)
-    - { type: free_reward,   weight: 5 }
+  enabled: false          # off → ∀ gacha txn blocked (earn incl.), ⊥ gacha UI. Tasks still pay chips. (H3)
+  pityEvery: 20           # rolls w/o finite shard before next roll forced finite (D4)
+  pityFinite: 1           # finite shards per pity
+  pullDailyCap: 10        # task-earned pulls per local day; buys ⊥ capped
+  topUpPrice: 5           # chips per 1 pull
+  bundleSize: 10
+  bundlePrice: 45
+  finiteShardChips: 20    # 1 finite shard = 20 chips toward a finite price
+  infiniteShardChips: 1   # display only
+  table:                  # weights, meant to sum 100. p = weight / Σ
+    infiniteShard: 87     # target = uniform pick ∀ infinite reward (87/N each, H1)
+    finiteShard: 5
+    chips3: 4
+    chips5: 2
+    chips10: 1
+    nothing: 1
 ```
-- `type` ∈ {`nothing`,`rebate_small`,`rebate_big`,`free_reward`}.
-- `value` present only on `rebate_small`|`rebate_big`. May exceed `cost`.
-- sum(weights)==0 | `outcomes` empty → subsystem behaves off.
-- ⊥ EV/house-edge check. 1 user, table = their knob.
+- Load migrates: v0.5 `cost`,`maxRollsPerDay`,`jackpotPopupMs`,`outcomes` dropped; missing|invalid new key → default; `enabled` kept (H4). Old ledger rows untouched.
+- Integer validation in settings tab (table ≥ 0, others ≥ 1); warning line when Σ table ≠ 100 (⊥ blocks).
+
+```ts
+// ledger rows (new kinds). None is a `credit` (V115).
+{ kind: "pull-earn";    date; key }                         // key = task credit key, lifecycle-deduped like a credit (H9, V90)
+{ kind: "pull-reverse"; date; reversalOf }                  // undoes the earn of that key (D2)
+{ kind: "pull-buy";     date; qty; chips }                  // qty ∈ {1, bundleSize}, chips = −price
+{ kind: "roll";         date; outcome; chips?; reward?; pity? } // outcome ∈ infinite|finite|chips3|chips5|chips10|nothing
+{ kind: "shard-grant";  date; type; reward?; reason; qty }  // type infinite|finite, reason roll|pity, qty 1 | pityFinite
+{ kind: "shard-spend";  date; type; reward; qty; chips? }   // finite: qty = s, chips = −c. infinite: qty = shardCost, ⊥ chips
+```
+- Table file (V88): `ref` = key | reversalOf | reward; `chips` col; `qty`,`outcome`,`pity`,`type`,`reason` in `note`.
+
+```ts
+// derived state — pure gachaState(entries, rewards, gacha, today). Cache allowed, ⊥ source of truth (V112).
+pulls: number;                          // V104 fold, clamp 0 each step
+pullsEarnedToday: number;               // net earns by earn date
+pityCounter: number;                    // roll rows since last finite shard-grant (H11)
+infiniteShards: Record<string, number>; // ∀ current infinite reward; orphaned names ⊥ shown (H8)
+finiteShards: number;
+```
+
+```yaml
+# reward note — new optional field (omit when absent, pattern V25)
+shardCost: 8   # OPTIONAL. integer ≥ 1. infinite shards to redeem; default = reward `price`, min 1 (H5; 1 shard = 1 chip). Infinite = servings −1.
+```
+
+#### v0.5 legacy (superseded by §I.gacha above; rows stay readable as history)
 
 ```ts
 export interface SpendEntry {
   kind: "spend";
   date: string;
-  reward?: string;              // absent on gacha ROLL; present on purchase + free-grant marker
+  reward?: string;              // absent on v0.5 gacha ROLL; present on purchase + free-grant marker
   price?: number;               // present on purchase + free-grant marker (0); absent on gacha roll
-  chips?: number;               // NEW. signed. purchase = -price. gacha roll = -cost + rebate.
+  chips?: number;               // signed. purchase = -price. v0.5 gacha roll = -cost + rebate.
                                 //   free-grant marker = absent (counts 0). pre-fix entry = absent (counts 0).
-  subtype?: "gacha";            // NEW. marks gacha spend (roll or free-grant marker)
-  outcome?: "nothing" | "rebate_small" | "rebate_big" | "free_reward"; // gacha only
+  subtype?: "gacha";            // v0.5 only: marks gacha spend (roll or free-grant marker). ⊥ written any more.
+  outcome?: "nothing" | "rebate_small" | "rebate_big" | "free_reward"; // v0.5 gacha only
 }
 export interface ClaimEntry {
   kind: "claim";
@@ -117,12 +152,19 @@ export interface ClaimEntry {
 - ∀ new `SpendEntry` field optional. Pre-fix entry `{reward,price}` reads unchanged, counts 0.
 
 ```ts
-// monthly aggregate — new fields
-gachaRolls: number;    // count spend where subtype=="gacha" & reward absent
-gachaRebated: number;  // total chips rebate results returned this month
-gachaClaims: number;   // count spend where subtype=="gacha" & outcome=="free_reward" & reward present.
-                       //   = free rewards won. Separate from paid `claimed`.
+// monthly aggregate — gacha fields
+gachaRolls: number;    // v0.5 history: count spend where subtype=="gacha" & reward absent
+gachaRebated: number;  // v0.5 history: total chips rebate results returned this month
+gachaClaims: number;   // v0.5 history: count spend where subtype=="gacha" & outcome=="free_reward" & reward present.
+pullsEarned: number;            // v2 (V113): pull-earn rows
+pullsBought: number;            // Σ pull-buy qty
+rolls: number;                  // roll rows
+rollChips: number;              // Σ roll chips
+finiteShardsGranted: number;    // Σ finite shard-grant qty
+infiniteShardsGranted: number;  // Σ infinite shard-grant qty
 ```
+
+### §I additions — reward metadata (v0.5, still current)
 
 ```yaml
 # reward note — new optional fields (same omit-when-absent pattern as V25)
@@ -162,7 +204,7 @@ gaming:
     8+  : 5
 ```
 - ⊥ `grouping` key, ⊥ `autoProcess` key. Session id always = date; Process always manual (design-spec §Q Q4,Q5).
-- Both tables = textarea + parser, pattern of gacha `outcomes` ([settings.ts:138](src/settings.ts)). `SettingGroup` needs app 1.11, manifest `minAppVersion` 1.5.0 ∴ ⊥ grid.
+- Both tables = textarea + parser, pattern of the v0.5 gacha `outcomes` field (removed in v2). `SettingGroup` needs app 1.11, manifest `minAppVersion` 1.5.0 ∴ ⊥ grid.
 
 ```markdown
 <!-- file: match note — one/session, in `gaming.folder` -->
@@ -239,7 +281,7 @@ interface Session {
 
 V1: ∀ completed checkbox (tagged|not, incl mochi habit line) → credit chips on transition to done.
 V2: crit lives on payout magnitude only, ⊥ reward identity. Roll independent per task & per milestone payout. Applies uniform to task|milestone|habit.
-V3: purchase|claim ⊥ credit chips (anti-loop). Only task/subtask/milestone/habit completion credits.
+V3 (amended V115): purchase|claim ⊥ credit chips (anti-loop). Only task/subtask/milestone/habit completion credits; the one exception is the gacha chip outcome (V108), which is written as `roll.chips` and never as `credit`.
 V4: milestone tag → pay `defaultBase × multiplier` (+own crit) for that one tagged task. Pure per-task multiplier — ⊥ relation to subtask payouts, ⊥ parent/child bonus, ⊥ on-top.
 V5: task tagged `#x2`/`#x3`/`#x5` → milestone. Respected wherever tag sits, any hierarchy depth. Nesting ⊥ matter.
 V6 (changed): balance = sum `chips` over credit + reversal + **spend** entries. Spend counts `e.chips` when present, 0 when absent. Credit+reversal logic unchanged. Defect fix — old wording (balance excludes spend) retired; V7 now correct. Unchecked completion nets 0.
@@ -287,27 +329,27 @@ V34: panel shows current-month stats row, read FROM ledger (V16 `aggregate` over
 ### §V new — v0.5 shop-gacha (from design-spec)
 
 V35: signed spend + new-only migration. `SpendEntry.chips` signed. `balance()` adds it: `e.chips` when present else 0. ⊥ date gate, ⊥ data migration. Pre-fix spend no `chips` → counts 0, stays free. Only post-fix spend lowers balance.
-V36: no negative balance. ∀ chip-spending txn (purchase | gacha roll) checks balance first, refused when cost > balance. Balance never < 0.
-V37: master enable guard. Check `gacha.enabled` first — before ∀ gacha txn (roll|rebate|free grant) & before showing any gacha UI. Off → no gacha section, no gacha config fields, gacha txn does nothing. Also off when sum(weights)==0 | `outcomes` empty.
-V38: weighted roll. At roll, weights→probabilities `p = weight / sum(weights)`, select 1 result. `rebate_small`|`rebate_big` returns `value` chips, net = `-cost + value`. `nothing`|`free_reward` add 0.
-V39: daily limit (SPEC addition). Count today's rolls FROM ledger: spend where `subtype=="gacha"` & `reward` absent & `date`==today. ⊥ stored counter, resets on date change. Refuse roll when `maxRollsPerDay > 0` & todayCount ≥ `maxRollsPerDay`. Check daily limit BEFORE balance.
-V40: roll entry. Roll writes 1 spend: `subtype "gacha"`, `chips = -cost + rebate`, `outcome`, ⊥ `reward`. Rebate in same entry, never separate credit. Gacha writes ⊥ credit → earn stats ⊥ show roll, only raw balance moves. Roll may net positive (design B).
-V41: gacha separate in aggregate. `aggregate()` ⊥ count gacha spend in `purchased`; reports `gachaRolls`,`gachaRebated`,`gachaClaims` (§I). Gacha never in `chipsBySource`,`chipsByTier`,`critCount`.
-V42: conditional section. Gacha section at top of shop, heading `🎰 Gacha`, thin divider below/above reward list. Shown only when `gacha.enabled`. Visibility = presence of whole section. ⊥ collapse control.
-V43: roll button + disabled states. Label `Roll Gacha (X chips)`. Tap target ≥ 40px. Two disabled states, two tooltips: balance < cost → disabled+dim, `Not enough chips`; daily limit reached (not unlimited) → disabled, `No rolls left today`. When limit applies (not unlimited) label = `Roll Gacha (X chips) · n/max today`; hide counter when `maxRollsPerDay`==0. Button locked during reveal anim (stops double spend). Reduced-motion path immediate → needs no lock.
-V44: tiered reveal (CSS + emoji only, ⊥ libs). Section shake ≤ 300ms, then per-result treatment. Placeholder holds reveal area before roll (⊥ layout jump), text `Roll the gacha to see your luck.`. Result stays until next roll | leave screen. Treatments:
+V36: no negative balance. ∀ chip-spending txn (purchase | pull-buy V105 | finite redeem `c` V111) checks balance first, refused when cost > balance. Balance never < 0.
+V37 **(superseded v0.10 → H3, V106)**: master enable guard. Check `gacha.enabled` first — before ∀ gacha txn (roll|rebate|free grant) & before showing any gacha UI. Off → no gacha section, no gacha config fields, gacha txn does nothing. Also off when sum(weights)==0 | `outcomes` empty.
+V38 **(superseded v0.10 → V107)**: weighted roll. At roll, weights→probabilities `p = weight / sum(weights)`, select 1 result. `rebate_small`|`rebate_big` returns `value` chips, net = `-cost + value`. `nothing`|`free_reward` add 0.
+V39 **(superseded v0.10 → V102 earn cap; rolls uncapped)**: daily limit (SPEC addition). Count today's rolls FROM ledger: spend where `subtype=="gacha"` & `reward` absent & `date`==today. ⊥ stored counter, resets on date change. Refuse roll when `maxRollsPerDay > 0` & todayCount ≥ `maxRollsPerDay`. Check daily limit BEFORE balance.
+V40 **(superseded v0.10 → V108)**: roll entry. Roll writes 1 spend: `subtype "gacha"`, `chips = -cost + rebate`, `outcome`, ⊥ `reward`. Rebate in same entry, never separate credit. Gacha writes ⊥ credit → earn stats ⊥ show roll, only raw balance moves. Roll may net positive (design B).
+V41 **(superseded v0.10 → V113; fields kept for history)**: gacha separate in aggregate. `aggregate()` ⊥ count gacha spend in `purchased`; reports `gachaRolls`,`gachaRebated`,`gachaClaims` (§I). Gacha never in `chipsBySource`,`chipsByTier`,`critCount`.
+V42 **(superseded v0.10 — UI removed, v2 UI TBD)**: conditional section. Gacha section at top of shop, heading `🎰 Gacha`, thin divider below/above reward list. Shown only when `gacha.enabled`. Visibility = presence of whole section. ⊥ collapse control.
+V43 **(superseded v0.10 — UI removed, v2 UI TBD)**: roll button + disabled states. Label `Roll Gacha (X chips)`. Tap target ≥ 40px. Two disabled states, two tooltips: balance < cost → disabled+dim, `Not enough chips`; daily limit reached (not unlimited) → disabled, `No rolls left today`. When limit applies (not unlimited) label = `Roll Gacha (X chips) · n/max today`; hide counter when `maxRollsPerDay`==0. Button locked during reveal anim (stops double spend). Reduced-motion path immediate → needs no lock.
+V44 **(superseded v0.10 — UI removed, v2 UI TBD)**: tiered reveal (CSS + emoji only, ⊥ libs). Section shake ≤ 300ms, then per-result treatment. Placeholder holds reveal area before roll (⊥ layout jump), text `Roll the gacha to see your luck.`. Result stays until next roll | leave screen. Treatments:
 - nothing: small, teasing, gentle fade. text random ∈ {`Nope! LMAO 🤣`,`Nope! 🤣`,`Better luck... nah 💀`,`Empty. Skill issue.`}
 - rebate_small: coin bounce, colour `--mf-coin`. text `+X chips! 🪙`
 - rebate_big: coin shower|scale-pop, brighter. text `+X chips!! 🎉`
 - free_reward: full centred burst overlay, scale-in. text `JACKPOT! 🎉 Pick your reward!` → picker opens (V51)
 
   small|big split from outcome table. `nothing` text random per roll.
-V45: jackpot overlay ≠ banned modal. Free-reward celebration = overlay, short, ⊥ block user, carries ⊥ decision. On-screen = `gacha.jackpotPopupMs` (default 3000ms). Tap dismisses sooner. After overlay → picker opens. ⊥ the ConfirmModal picker PRD bans. Reduced-motion → short handoff ~400ms, ignores setting.
-V46: free reward w/ empty pool. `free_reward` occurs but no reward has capacity → result becomes `nothing`. Roll stands, chips spent, daily limit used. ⊥ change screen. ⊥ pre-check pool (would leak table info). Reveal shows teasing headline `Free reward!`, then `No rewards, huh? LOL too bad 🤣`, then dim honest hint `Every reward is sold out or at capacity — nothing to grant.` Picker opens only w/ non-empty list.
-V47: reduced motion + sound. All motion inside `@media (prefers-reduced-motion: no-preference)`. Reduced → immediate text change, ⊥ shake/burst; jackpot → straight to picker. ⊥ sound.
-V48: free win = open purchase, no cost, claimed later. Free reward = open purchase in "Waiting to claim" queue, granted at 0 chip cost. User claims later via usual claim flow (V8). ⊥ immediate claim.
-V49: grant marker. At pick, write spend `{reward: X, price: 0, subtype: "gacha", outcome: "free_reward"}`. ⊥ `chips` → counts 0 in balance. `subtype "gacha"` → aggregate ⊥ count in `purchased`. Gacha-origin proof on this marker. Later claim = normal `{kind:"claim", reward:X}`, ⊥ `source`.
-V50: `grantFree` helper (new, pure). ⊥ reuse `purchase()` (it checks balance can pay `r.price` → would refuse free win for broke user). Add to `rewards.ts`:
+V45 **(superseded v0.10 — UI removed, v2 UI TBD)**: jackpot overlay ≠ banned modal. Free-reward celebration = overlay, short, ⊥ block user, carries ⊥ decision. On-screen = `gacha.jackpotPopupMs` (default 3000ms). Tap dismisses sooner. After overlay → picker opens. ⊥ the ConfirmModal picker PRD bans. Reduced-motion → short handoff ~400ms, ignores setting.
+V46 **(superseded v0.10 — UI removed, v2 UI TBD)**: free reward w/ empty pool. `free_reward` occurs but no reward has capacity → result becomes `nothing`. Roll stands, chips spent, daily limit used. ⊥ change screen. ⊥ pre-check pool (would leak table info). Reveal shows teasing headline `Free reward!`, then `No rewards, huh? LOL too bad 🤣`, then dim honest hint `Every reward is sold out or at capacity — nothing to grant.` Picker opens only w/ non-empty list.
+V47 **(superseded v0.10 — UI removed, v2 UI TBD)**: reduced motion + sound. All motion inside `@media (prefers-reduced-motion: no-preference)`. Reduced → immediate text change, ⊥ shake/burst; jackpot → straight to picker. ⊥ sound.
+V48 **(superseded v0.10 → V110 infinite redeem opens the purchase)**: free win = open purchase, no cost, claimed later. Free reward = open purchase in "Waiting to claim" queue, granted at 0 chip cost. User claims later via usual claim flow (V8). ⊥ immediate claim.
+V49 **(superseded v0.10 → V110; ⊥ marker written, old markers stay history)**: grant marker. At pick, write spend `{reward: X, price: 0, subtype: "gacha", outcome: "free_reward"}`. ⊥ `chips` → counts 0 in balance. `subtype "gacha"` → aggregate ⊥ count in `purchased`. Gacha-origin proof on this marker. Later claim = normal `{kind:"claim", reward:X}`, ⊥ `source`.
+V50 **(still current — reused by V110, V111)**: `grantFree` helper (new, pure). ⊥ reuse `purchase()` (it checks balance can pay `r.price` → would refuse free win for broke user). Add to `rewards.ts`:
 ```ts
 /** Free grant: an open purchase at no cost. It checks capacity only. */
 export function grantFree(r: Reward, today: string): boolean {
@@ -318,7 +360,7 @@ export function grantFree(r: Reward, today: string): boolean {
   return true;
 }
 ```
-V51: picker screen. `Screen` type → `"home" | "add" | "picker"`. `render()` gets `"picker"` branch, same screen-swap as `"add"`. ⊥ modal. Header `Choose your free reward`. Lists ∀ reward w/ capacity, ignores price+balance (free), sorts like shop. Card compact, reuses `.mf-card`; shows `Free` badge in place of price+buy button. On select → `grantFree(r, today)`, write grant marker, write reward note, screen→`"home"`, render. May show 150ms pulse on chosen card before swap. Back button forfeits win (⊥ grant, ⊥ refund; roll cost stays spent). Picker reached only after `free_reward` roll. ⊥ nav button to picker.
+V51 **(superseded v0.10 — picker removed)**: picker screen. `Screen` type → `"home" | "add" | "picker"`. `render()` gets `"picker"` branch, same screen-swap as `"add"`. ⊥ modal. Header `Choose your free reward`. Lists ∀ reward w/ capacity, ignores price+balance (free), sorts like shop. Card compact, reuses `.mf-card`; shows `Free` badge in place of price+buy button. On select → `grantFree(r, today)`, write grant marker, write reward note, screen→`"home"`, render. May show 150ms pulse on chosen card before swap. Back button forfeits win (⊥ grant, ⊥ refund; roll cost stays spent). Picker reached only after `free_reward` roll. ⊥ nav button to picker.
 V52: reward metadata model. `Reward` gets optional `desc` (≤280 chars) + `emoji`. Both top-level (Dataview), omit when absent. Pattern of V25.
 V53: emoji validation. Valid emoji = exactly 1 emoji grapheme (family 👨‍👩‍👧, flag 🇮🇩, skin-tone 👍🏽 each = 1). Refuse text, >1 emoji, empty. Pure helper in `rewards.ts`, form reuses:
 ```ts
@@ -411,6 +453,26 @@ V92: stale aggregate re-rolled on load. Month rolled BEFORE V90 baked duplicates
 V93: duplicate credit rows pruned from disk on load, closed months only, own lane only. V90 makes them stop counting, ⊥ removes them (58 rows ∈ 2026-09 alone). 2 hard constraints: (a) closed month only — an open month still takes appends, & rewriting from a base a queued append already moved is V13's double-pay bug; a closed month is quiet ∴ safe. (b) own `<month>.<device>.md` only — pruning another device's file puts 2 writers back on 1 path = exactly the conflict V87 split to escape. ∴ each device drops only ITS losers; month fully pruned once both ran. Legacy unsuffixed file ⊥ owner ∴ never rewritten. Winner rule = V90's lifecycle fold, applied per file in V89 canonical order ∴ prune result ≡ read-time dedupe result within the month; month-scoped fold starts w/ ⊥ key live ∴ can only keep more, never deletes a re-credit. Strict parse: unreadable file aborts prune ⊥ reads empty (would wipe purchase history). Scoped by `duplicateCreditMonths` measured at load BEFORE the collapse ∴ clean vault reads 0 extra files. Idempotent: 2nd run drops 0, writes 0.
 V94: `recompute-wallet` command = `reload()` + `writeWalletCache(balance())`. wallet.md = write-only display cache (V87, ⊥ `readWallet` ∈ src) ∴ can look wrong (LiveSync kept other device's revision), never BE wrong. Rescan (V32) & plugin reload already recompute it; this is the door that ⊥ walks the vault.
 
+### §V new — v0.10 shard gacha v2 (from PRD Shard Gacha v2; replaces V37–V49, V51)
+
+Decisions D1–D5 (Lyth) & H1–H11 (Hotaru) recorded in `.scratch/shard-gacha-v2/spec.md`; cited inline. UI (panel, roll, shard cards, reveal) deferred — `view.ts` renders ⊥ gacha section, `// TODO(shard-gacha-v2 UI)`.
+
+V102 Earn. On `credit` w/ source ∈ {task, subtask, milestone}, gacha enabled → write `pull-earn {date, key}` unless today's net earned count (earns − reverses, by the earn's `date`) ≥ `pullDailyCap`. Dates = same `today()` credits use. 1 pull per credit whatever its multiplier. habit|gaming ⊥ earn (H2). A key w/ a live `pull-earn` ⊥ earns again — 2nd row = H9 noise, dropped on load. After its `pull-reverse`, a re-tick earns again (cap applies; R1, issue 06). (PULL-1, PULL-2, H2, H3)
+V103 Reverse. On `reversal` of a key w/ live `pull-earn` → write `pull-reverse {date, reversalOf}`. Bank has a pull → removed; bank 0 (spent) → written off, bank stays 0. Frees that day's cap slot. (D2)
+V104 Bank. `pulls` = fold canonical order: earn +1, buy +qty, roll −1, reverse −1, clamp 0 after each step. ⊥ upper cap. Reverse bites only while its earn live ∴ duplicated reverse row counts once. (PULL-3, PULL-6, D2)
+V105 Buy. `buyPulls(qty)` accepts only `1` (`topUpPrice`) | `bundleSize` (`bundlePrice`). Denied when balance < price. 1 row `pull-buy {date, qty, chips: −price}`. ⊥ count cap, ⊥ cooldown. (PULL-4..6, SHARD-10)
+V106 Roll guard. `"off"` when disabled | Σ table ≤ 0 | only the infinite slice has weight & N = 0. `"no-pulls"` when pulls = 0. (ROLL-1, H3)
+V107 Draw. `pityCounter ≥ pityEvery` → `finite`, `pity: true` (replaces draw, still spends a pull; default 20 ∴ roll 21 forced, D4). Else weighted draw over {infiniteShard, finiteShard, chips3, chips5, chips10, nothing}. N infinite rewards = 0 → infinite weight left out = spread ∝ over rest (D5). N ≥ 1 → target = uniform pick (exact 87/N, ⊥ ceil, H1), cut from same random number. `Rng` injected. (ROLL-2, ROLL-3)
+V108 Roll write. ∀ roll → 1 `roll {date, outcome, chips?, reward?, pity?}`. Chip outcome sets `chips: +3|+5|+10`, ⊥ crit. Shard outcome also writes `shard-grant {date, type, reward?, reason: roll|pity, qty}`; natural grant qty 1, pity qty `pityFinite`. (ROLL-4, ROLL-5, D1)
+V109 Balance. `balance()` also sums `chips` on `roll`, `pull-buy`, `shard-spend`. (D1)
+V110 Infinite redeem. Reward `servings == −1`; requires `infiniteShards[reward] ≥ shardCost` (default = `price`, min 1, H5). Writes `shard-spend {type: infinite, reward, qty: shardCost}` (⊥ chips) + free grant (`grantFree`, open purchase → claim queue). ⊥ chip mixing. (SHARD-2, H6)
+V111 Finite redeem. `redeemFinite(reward, s)`: requires capacity, `0 ≤ s ≤ min(pool, ceil(price/finiteShardChips))`, balance ≥ `c` where `c = max(0, price − finiteShardChips·s)`. Writes `shard-spend {type: finite, reward, qty: s, chips: −c}` + open purchase (purchase semantics, affordability vs `c`). ⊥ separate `spend` row. Pure `finiteQuote(price, s, pool) → {c, overpay, ok}`; overpay = `max(0, 20s − price)`, lost (D3). (SHARD-7, SHARD-8, H7)
+V112 Derived state. Pure `gachaState(entries, rewards, gacha, today)` → `{pulls, pullsEarnedToday, pityCounter, infiniteShards, finiteShards}`. pityCounter = roll rows since last finite `shard-grant` ∴ a `pityEvery` change applies on next roll (H11). Cache allowed, ⊥ source of truth.
+V113 Aggregate. Monthly aggregate gains `pullsEarned`, `pullsBought`, `rolls`, `rollChips`, `finiteShardsGranted`, `infiniteShardsGranted`. New kinds ⊥ count toward `purchased`, `chipsBySource`, `critCount`. Legacy `gachaRolls`/`gachaRebated`/`gachaClaims` stay for history. (D1)
+V114 Settings. `gacha` keys = exactly PRD data model (§I.gacha). Settings tab edits each w/ integer validation + warning line when Σ table ≠ 100. Legacy keys migrated on load per H4. (ROLL-6)
+V115 Amend V3. "...credits; the one exception is the gacha chip outcome (V108), which is written as `roll.chips` and never as `credit`." Chip EV ≈ 0.32/pull vs pull price ≥ 4.5 ∴ ⊥ loop. (D1)
+- Dedupe (H9, extends V90/V93; amended R1): `pull-earn`/`pull-reverse` fold like credit/reversal in their own key space — an earn while live drops, an earn after a reverse is kept (read-time + on-disk prune). `pull-reverse` rows never dropped. `pull-buy`, `roll`, `shard-grant`, `shard-spend` = repeatable events, ⊥ deduped.
+
 ## §T
 
 id|status|task|cites
@@ -475,6 +537,11 @@ T58|x|device-suffix aggregates path, union + collapse by month on read|V91,V87,V
 T59|x|re-roll own stale closed-month aggregates on load|V92,V90,V33,V16
 T60|x|prune duplicate credit rows from own closed-month ledger files on load|V93,V90,V89,V87,V13
 T61|x|`recompute-wallet` command|V94,V32,V87
+T62|x|shard gacha engine: earn/reverse/buy/roll/draw/pity/redeem/quote + `gachaState`, pure w/ injected rng|V102,V103,V104,V105,V106,V107,V108,V110,V111,V112
+T63|x|new ledger kinds: balance, table round-trip, `pull-earn` dedupe, aggregate fields|V109,V113,V88,V90,V93
+T64|x|`gacha` settings v2 + load migration + integer fields + table-sum warning; reward `shardCost`|V114,I.gacha
+T65|x|drop v0.5 roll/reveal/picker UI; `TODO(shard-gacha-v2 UI)` marker|V42..V47,V51
+T66| |shard gacha v2 panel UI (pulls, roll, shard cards, redeem, reveal) — with Lyth|UI-1..UI-4
 
 ## §B
 

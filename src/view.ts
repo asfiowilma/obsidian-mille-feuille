@@ -3,11 +3,11 @@ import type MilleFeuillePlugin from "./main.js";
 import type { Reward } from "./rewards.js";
 import {
   openCount, remaining, canBuy, isStale, oldestOpenAgeDays, slug,
-  hasCapacity, isSingleEmoji,
+  hasCapacity, isSingleEmoji, shardCostOf,
 } from "./rewards.js";
 import { aggregate } from "./ledger.js";
-import type { SpendEntry, ClaimEntry } from "./ledger.js";
-import { gachaActive, todayRollCount } from "./gacha.js";
+import type { SpendEntry, ClaimEntry, PullBuyEntry, RollEntry, ShardSpendEntry, LedgerEntry } from "./ledger.js";
+import { infiniteRewards, finiteQuote, finiteRange, drawTier, type Draw, type GachaState } from "./gacha.js";
 import {
   CAPS, scoreOf, chipsOf, bandCap, matchChips, pendingOf, pendingChips, reviewedUnknowns, bossOf,
   type Match, type Session, type Threshold, type Band, type RayState,
@@ -20,7 +20,7 @@ const fmt = (n: number): string => (n === Infinity ? "∞" : n.toLocaleString())
 const countsLine = (r: Reward): string =>
   `${r.purchasedCount} bought · ${r.claimedCount} claimed · ${fmt(remaining(r))} left`;
 
-type Screen = "home" | "add" | "picker" | "match";
+type Screen = "home" | "add" | "match";
 
 interface FormState {
   name: string;
@@ -47,6 +47,46 @@ const formFrom = (r: Reward): FormState => ({
 });
 
 type ShopSort = "name" | "price-low" | "price-high";
+
+type LogEntry = SpendEntry | ClaimEntry | PullBuyEntry | RollEntry | ShardSpendEntry;
+const LOG_KINDS = new Set<LedgerEntry["kind"]>(["spend", "claim", "pull-buy", "roll", "shard-spend"]);
+
+/** One revealed roll: what the stage, the roll log and the summary show for a draw. §U2 */
+interface RevealCell {
+  d: Draw;
+  tier: number;
+  emoji: string;
+  short: string;
+  line: string;
+  chips: number;
+  shards: number; // finite shards granted
+}
+interface ShardRef { card: HTMLElement; fill: HTMLElement; lab: HTMLElement; btn: HTMLButtonElement; cost: number }
+/** The live gacha nodes a reveal updates in place while `render()` is held off. */
+interface GachaEls {
+  stage: HTMLElement; cells: HTMLElement; result: HTMLElement; bank: HTMLElement; chips: HTMLElement; pool: HTMLElement;
+  log: () => void; shards: Map<string, ShardRef>;
+}
+const paintShard = (ref: ShardRef, have: number): void => {
+  ref.card.toggleClass("full", have >= ref.cost);
+  ref.fill.style.width = Math.min(100, (have / ref.cost) * 100) + "%";
+  ref.lab.setText(`${have} / ${ref.cost} shards`);
+  ref.btn.toggle(have >= ref.cost);
+};
+/** One roll: its line. Ten: counts per kind, e.g. `1×🧩 · 7 shards · +3🪙 · 1 nothing`. */
+const rollSummary = (list: RevealCell[]): string => {
+  if (list.length === 1) return `🎲 → ${list[0].line}`;
+  const count = (o: Draw["outcome"]) => list.filter((c) => c.d.outcome === o).length;
+  const fi = count("finite"), sh = count("infinite"), no = count("nothing");
+  const ch = list.reduce((a, c) => a + c.chips, 0);
+  return [fi && `${fi}×🧩`, sh && `${sh} shard${sh > 1 ? "s" : ""}`, ch && `+${ch}🪙`, no && `${no} nothing`].filter(Boolean).join(" · ");
+};
+const hhmm = (): string => new Date().toTimeString().slice(0, 5);
+const reducedMotion = (): boolean => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+// Reveal timing from the approved sketch: single ~540ms (nothing) … ~960ms (pity). §U3
+const DROP = 240, SHAKE = [60, 110, 200, 280, 360, 440];
+const T1 = { open: 200, settle: 80 };
+const T10 = { lead: 560, open: 220, stagger: 110, hold: 320, settle: 200 };
 
 // §V62 log-screen state. Raw stats only — the score and the chips are derived on every paint.
 // §V95 `ray` / `focus` null and `farmUnk` mean the watcher left a `?`; `auto` holds the fields it
@@ -118,19 +158,6 @@ const thLabel = (t: Threshold, boss: string): string => {
   return `${text} +${t.pts}`;
 };
 
-// §V44 nothing-result copy, random per roll.
-const NOTHING_TEXT = ["Nope! LMAO 🤣", "Nope! 🤣", "Better luck... nah 💀", "Empty. Skill issue."];
-const reducedMotion = (): boolean => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-// Static reveal payload — persists across re-renders until the next roll. §V44
-interface GachaReveal {
-  big: string;
-  msg: string;
-  sub?: string;
-  hint?: string;
-  win: boolean;
-}
-
 export class MilleFeuilleView extends ItemView {
   private screen: Screen = "home";
   private form = blankForm();
@@ -138,14 +165,24 @@ export class MilleFeuilleView extends ItemView {
   private shopQuery = "";
   private shopSort: ShopSort = "price-high";
   private shopAffordable = false;
-  private gachaReveal: GachaReveal | null = null;
-  private gachaAnimating = false;
   private matchForm = blankMatch();
   private focusDraft = "";
   // §V98 review mode: which draft note and which row is on screen. null = hand-played match.
   private draftId: string | null = null;
   private draftIdx = 0;
   private savedRows = new Set<number>(); // rows she saved out of order, so `reviewed` can catch up
+  // §U1-§U5 gacha panel. The roll log lives for this session only.
+  private rolling = false; // §U3 Roll stays locked for the whole reveal
+  private skip: (() => void) | null = null;
+  private rollLog: { t: string; line: string; tier: number }[] = [];
+  private logOpen = false;
+  private lastCells: RevealCell[] = [];
+  private lastNote = "";
+  private finOpen: string | null = null; // shop card with the finite redeem stepper open
+  private finS = 0;
+  private secOpen = { gacha: false, shards: false }; // §U8 survives re-render, resets on reload
+  private lockEls: HTMLButtonElement[] = [];
+  private gEls: GachaEls | null = null;
 
   constructor(leaf: WorkspaceLeaf, private plugin: MilleFeuillePlugin) {
     super(leaf);
@@ -155,14 +192,20 @@ export class MilleFeuilleView extends ItemView {
   getDisplayText(): string { return "mille-feuille"; }
   getIcon(): string { return "cookie"; }
 
+  private walletRO: ResizeObserver | null = null; // §U13 feeds --mf-wallet-h for the sticky headers
+
   async onOpen(): Promise<void> { this.render(); }
 
+  async onClose(): Promise<void> { this.walletRO?.disconnect(); this.walletRO = null; }
+
   render(): void {
+    if (this.rolling) return; // §U3 a refresh would wipe the stage mid-reveal; doRoll renders at the end
     const root = this.contentEl;
+    this.walletRO?.disconnect();
+    this.walletRO = null;
     root.empty();
     root.addClass("mf-root");
     if (this.screen === "home") this.renderHome(root);
-    else if (this.screen === "picker") this.renderPicker(root);
     else if (this.screen === "match") this.renderMatch(root);
     else this.renderAdd(root);
   }
@@ -179,6 +222,8 @@ export class MilleFeuilleView extends ItemView {
     const grow = wallet.createDiv({ cls: "mf-grow" });
     grow.createSpan({ cls: "mf-amt", text: fmt(bal) });
     grow.createSpan({ cls: "mf-cap", text: bal === 0 ? "No chips yet. Finish a task to earn some." : "chips banked" });
+    this.walletRO = new ResizeObserver(() => root.style.setProperty("--mf-wallet-h", `${wallet.offsetHeight}px`));
+    this.walletRO.observe(wallet);
 
     // §V34 current-month stats, read live from ledger
     const stats = aggregate(p.entries, today().slice(0, 7));
@@ -187,7 +232,8 @@ export class MilleFeuilleView extends ItemView {
     this.stat(statRow, fmt(earned), "earned this month");
     this.stat(statRow, String(stats.claimed), "claimed");
     this.stat(statRow, String(stats.critCount), "crits");
-    if (stats.gachaClaims > 0) this.stat(statRow, String(stats.gachaClaims), "gacha wins"); // §V41 separate from paid claims
+    if (stats.rolls > 0) this.stat(statRow, String(stats.rolls), "rolls"); // §V113
+    if (stats.rollChips > 0) this.stat(statRow, `+${fmt(stats.rollChips)}`, "roll chips");
 
     const rewards = p.rewards;
     const queue = rewards.filter((r) => openCount(r) > 0)
@@ -196,45 +242,48 @@ export class MilleFeuilleView extends ItemView {
     const staleCount = rewards.filter((r) => isStale(r, today(), stale)).length;
 
     // waiting to claim
-    this.section(root, "Waiting to claim", staleCount ? `${staleCount} stale` : null);
+    const { body: qBody } = this.section(root, "Waiting to claim", staleCount ? `${staleCount} stale` : null);
     if (!queue.length) {
-      root.createDiv({ cls: "mf-empty-q", text: "Nothing waiting. Buy a reward and it lands here until you claim it." });
+      qBody.createDiv({ cls: "mf-empty-q", text: "Nothing waiting. Buy a reward and it lands here until you claim it." });
     } else {
-      for (const r of queue) this.queueCard(root, r, stale);
+      for (const r of queue) this.queueCard(qBody, r, stale);
     }
 
     // §V69 gaming section sits between the queue and the gacha section.
     this.renderGamingSec(root);
 
-    // §V42 gacha section between the queue and the shop.
-    this.renderGacha(root);
+    // §U1 gacha section between the queue and the shop, only while the gacha is on (UI-4).
+    this.lockEls = [];
+    this.gEls = null;
+    const gs = p.settings.gacha.enabled ? p.gachaState() : null;
+    if (gs) this.renderGacha(root, bal, gs);
 
     // shop
-    const shopSec = this.section(root, "Shop", null);
-    const addBtn = shopSec.createEl("button", { cls: "mf-lnk", text: "+ New reward" });
+    const { head: shopHead, body: shopBody } = this.section(root, "Shop", null);
+    const addBtn = shopHead.createEl("button", { cls: "mf-lnk", text: "+ New reward" });
     addBtn.onclick = () => { this.editing = null; this.screen = "add"; this.form = blankForm(); this.render(); };
     if (!shop.length) {
-      root.createDiv({ cls: "mf-empty-q", text: "No rewards yet. Add one to start saving." });
+      shopBody.createDiv({ cls: "mf-empty-q", text: "No rewards yet. Add one to start saving." });
     } else {
-      this.shopToolbar(root);
+      this.shopToolbar(shopBody);
       const shown = this.filterSortShop(shop, bal);
       if (!shown.length) {
-        root.createDiv({ cls: "mf-empty-q", text: "No rewards match your filters." });
+        shopBody.createDiv({ cls: "mf-empty-q", text: "No rewards match your filters." });
       } else {
-        for (const r of shown) this.shopCard(root, r, bal);
+        for (const r of shown) this.shopCard(shopBody, r, bal);
       }
     }
 
-    // ledger — this month's transaction log (spend + claim, incl gacha), newest first §V
-    this.section(root, "Ledger", null);
+    // ledger — this month's transaction log (spend, claim, pull buys, rolls, shard redeems), newest first §V
+    const { body: lBody } = this.section(root, "Ledger", null);
     const month = today().slice(0, 7);
-    const all = p.entries.filter((e): e is SpendEntry | ClaimEntry => e.kind === "spend" || e.kind === "claim");
+    const all = p.entries.filter((e): e is LogEntry => LOG_KINDS.has(e.kind));
     const log = all.filter((e) => e.date.startsWith(month));
     if (!log.length) {
-      root.createDiv({ cls: "mf-empty-q", text: "No purchases this month." });
+      lBody.createDiv({ cls: "mf-empty-q", text: "No purchases this month." });
     } else {
-      for (let i = log.length - 1; i >= 0; i--) this.ledgerRow(root, log[i]);
-      if (all.length > log.length) root.createDiv({ cls: "mf-ledger-more", text: "Older entries hidden" });
+      for (let i = log.length - 1; i >= 0; i--) this.ledgerRow(lBody, log[i]);
+      if (all.length > log.length) lBody.createDiv({ cls: "mf-ledger-more", text: "Older entries hidden" });
     }
   }
 
@@ -272,11 +321,13 @@ export class MilleFeuilleView extends ItemView {
     s.createSpan({ cls: "mf-stat-l", text: label });
   }
 
-  private section(root: HTMLElement, title: string, pill: string | null): HTMLElement {
-    const sec = root.createDiv({ cls: "mf-sec" });
-    sec.createSpan({ cls: "mf-sec-h", text: title });
-    if (pill) sec.createSpan({ cls: "mf-pill", text: pill });
-    return sec;
+  /** §U12 each section is its own box so its sticky header releases when the section scrolls out. */
+  private section(root: HTMLElement, title: string, pill: string | null): { head: HTMLElement; body: HTMLElement } {
+    const box = root.createDiv({ cls: "mf-block" });
+    const head = box.createDiv({ cls: "mf-sec" });
+    head.createSpan({ cls: "mf-sec-h", text: title });
+    if (pill) head.createSpan({ cls: "mf-pill", text: pill });
+    return { head, body: box.createDiv({ cls: "mf-block-body" }) };
   }
 
   private queueCard(root: HTMLElement, r: Reward, staleAfter: number): void {
@@ -309,7 +360,7 @@ export class MilleFeuilleView extends ItemView {
       setTooltip(card, r.desc); // §V styled tooltip on hover
       card.addClass("mf-clickable");
       card.onclick = (ev) => { // §V ...and a styled popover on click (buttons/links still work)
-        if ((ev.target as HTMLElement).closest("button, a")) return;
+        if ((ev.target as HTMLElement).closest("button, a, .mf-rd")) return;
         showDescPopover(r.desc!, ev.clientX, ev.clientY);
       };
     }
@@ -337,6 +388,71 @@ export class MilleFeuilleView extends ItemView {
     }
   }
 
+  /** §U10 finite redeem card inside 🧩 Shards: an inline stepper, never a modal. */
+  private finiteCard(root: HTMLElement, r: Reward, bal: number, pool: number): void {
+    const card = root.createDiv({ cls: "mf-card" + (hasThumbSlot(r) ? " has-thumb" : "") });
+    thumbEl(card, r);
+    const body = card.createDiv({ cls: "mf-card-body" });
+    const top = body.createDiv({ cls: "mf-foot" });
+    top.createSpan({ cls: "mf-name", text: r.name });
+    priceEl(top, r.price);
+    const open = this.finOpen === r.name;
+    const toggle = body.createEl("button", { cls: "mf-btn btn-ghost mf-rd-open", text: open ? "Close" : "Redeem…" });
+    this.lockEls.push(toggle); // §U3 no redeem mid-reveal
+    toggle.onclick = () => {
+      this.finOpen = open ? null : r.name;
+      this.finS = finiteRange(r.price, pool, this.plugin.settings.gacha.finiteShardChips).preset;
+      this.render();
+    };
+    if (open) this.finiteRedeem(body, r, bal, pool);
+  }
+
+  /** §U7,§U8 collapsible home section, same pattern as 🎮 Gaming; open state lives on the view. */
+  private gachaSec(root: HTMLElement, key: "gacha" | "shards", title: string, pills: { text: string; pill?: boolean }[]): HTMLElement {
+    const det = root.createEl("details", { cls: "mf-gm-sec" });
+    det.open = this.secOpen[key];
+    det.addEventListener("toggle", () => { this.secOpen[key] = det.open; });
+    const sum = det.createEl("summary", { cls: "mf-gm-sum" });
+    sum.createSpan({ cls: "mf-sec-h", text: title });
+    const right = sum.createDiv({ cls: "mf-gm-sum-right" });
+    for (const p of pills) right.createSpan({ cls: p.pill ? "mf-pill" : "mf-gm-count", text: p.text });
+    return det;
+  }
+
+  private finiteRedeem(body: HTMLElement, r: Reward, bal: number, pool: number): void {
+    const fsc = this.plugin.settings.gacha.finiteShardChips;
+    const { max } = finiteRange(r.price, pool, fsc);
+    const s = Math.min(this.finS, max);
+    const q = finiteQuote(r.price, s, pool, fsc);
+    const poor = q.c > bal;
+    const set = (v: number) => { this.finS = v; this.render(); };
+    const rd = body.createDiv({ cls: "mf-rd" });
+    const row = rd.createDiv({ cls: "mf-rd-r" });
+    const step = row.createDiv({ cls: "mf-rd-step" });
+    const minus = step.createEl("button", { text: "−", attr: { "aria-label": "Fewer shards" } });
+    minus.disabled = s <= 0;
+    minus.onclick = () => set(s - 1);
+    step.createSpan({ cls: "mf-rd-v", text: `${s}🧩` });
+    const plus = step.createEl("button", { text: "+", attr: { "aria-label": "More shards" } });
+    plus.disabled = s >= max;
+    plus.onclick = () => set(s + 1);
+    row.createEl("button", { cls: "mf-btn btn-ghost", text: "Chips only" }).onclick = () => set(0);
+    row.createEl("button", { cls: "mf-btn btn-ghost", text: "Max" }).onclick = () => set(max);
+    rd.createDiv({ cls: "mf-rd-live", text: `${s}🧩 + ${fmt(q.c)}🪙` });
+    if (q.overpay) rd.createDiv({ cls: "mf-rd-warn", text: `Overpays by ${q.overpay}🪙` });
+    const foot = rd.createDiv({ cls: "mf-rd-r" });
+    const go = foot.createEl("button", { cls: "mf-btn btn-primary", text: "Redeem" });
+    go.disabled = poor || !q.ok;
+    if (poor) go.setAttr("title", "Not enough chips");
+    this.lockEls.push(go);
+    go.onclick = async () => {
+      go.disabled = true;
+      if ((await this.plugin.redeemFinite(r, s)).ok) this.finOpen = null;
+      this.render();
+    };
+    foot.createEl("button", { cls: "mf-btn btn-ghost", text: "Cancel" }).onclick = () => { this.finOpen = null; this.render(); };
+  }
+
   private cardActions(parent: HTMLElement, r: Reward): void {
     const acts = parent.createDiv({ cls: "mf-card-acts" });
     const btn = acts.createEl("button", { cls: "mf-icon-btn", text: "⋯" });
@@ -351,12 +467,22 @@ export class MilleFeuilleView extends ItemView {
     };
   }
 
-  private ledgerRow(root: HTMLElement, e: SpendEntry | ClaimEntry): void {
+  private ledgerRow(root: HTMLElement, e: LogEntry): void {
     const row = root.createDiv({ cls: "mf-ledger-row" });
     row.setAttr("title", e.date); // §V date only — no clock time is stored
     let label: string, amt = "", amtCls = "";
     if (e.kind === "claim") {
       label = `Claimed ${e.reward}`;
+    } else if (e.kind === "pull-buy") {
+      label = `🎟️ Bought ${e.qty} pull${e.qty === 1 ? "" : "s"}`;
+      amt = fmt(e.chips);
+      amtCls = " neg";
+    } else if (e.kind === "roll") {
+      label = `🎲 Roll → ${e.chips ? "chips" : this.cellOf(e).line}`; // the amount column carries the number
+      if (e.chips) { amt = `+${fmt(e.chips)}`; amtCls = " pos"; }
+    } else if (e.kind === "shard-spend") {
+      label = `🧩 Redeemed ${e.reward} · ${e.qty} ${e.type === "finite" ? "🧩" : "shards"}`;
+      if (e.chips) { amt = fmt(e.chips); amtCls = " neg"; }
     } else if (e.subtype === "gacha") {
       if (e.reward === undefined) { // roll
         label = "🎰 Gacha roll";
@@ -375,177 +501,324 @@ export class MilleFeuilleView extends ItemView {
     if (amt) row.createSpan({ cls: "mf-amt" + amtCls, text: `${amt}🪙` });
   }
 
-  // ---------------- GACHA (§V42-§V47) ----------------
-  private renderGacha(root: HTMLElement): void {
+  // ---------------- SHARD GACHA (§U1-§U6) ----------------
+  // Pull panel → reveal stage → roll log → infinite shard cards → finite pool. Every price and
+  // size comes from settings.
+
+  private renderGacha(root: HTMLElement, bal: number, gs: GachaState): void {
     const p = this.plugin;
     const g = p.settings.gacha;
-    if (!gachaActive(g)) return; // §V37 section presence == visibility, no collapse control
-    const bal = p.balance();
-    const rolls = todayRollCount(p.entries, today());
-    const limited = g.maxRollsPerDay > 0;
-    const capped = limited && rolls >= g.maxRollsPerDay;
+    const inf = infiniteRewards(p.rewards);
+    const ready = inf.filter((r) => (gs.infiniteShards[r.name] ?? 0) >= shardCostOf(r)).length;
+    const gSec = this.gachaSec(root, "gacha", "🎰 Gacha", [{ text: `${gs.pulls} pull${gs.pulls === 1 ? "" : "s"}` }]);
+    const panel = gSec.createDiv({ cls: "mf-pull" });
 
-    // §V52 collapsible: closed by default only when no rolls left today; open otherwise (incl. broke).
-    const det = root.createEl("details", { cls: "mf-gacha-sec" });
-    det.open = !capped;
-    const head = det.createEl("summary", { cls: "mf-gacha-sum" });
-    head.createSpan({ cls: "mf-sec-h", text: "🎰 Gacha" });
-    if (limited) head.createSpan({ cls: "mf-gacha-rolls" + (capped ? " low" : ""), text: `${rolls}/${g.maxRollsPerDay} today` });
+    const bank = panel.createDiv({ cls: "mf-bank" });
+    const pulls = bank.createDiv({ cls: "mf-bank-pulls" });
+    const bankN = pulls.createSpan({ cls: "mf-bank-n", text: String(gs.pulls) });
+    pulls.createSpan({ cls: "mf-bank-u", text: gs.pulls === 1 ? "pull" : "pulls" });
+    const wal = bank.createDiv({ cls: "mf-bank-wal" });
+    wal.createSpan({ text: "🪙" });
+    const chipsN = wal.createSpan({ cls: "tnum", text: fmt(bal) });
 
-    const box = det.createDiv({ cls: "mf-gacha" });
-    const stage = box.createDiv({ cls: "mf-gacha-stage" });
-    this.paintStage(stage);
+    const hot = gs.pityCounter >= g.pityEvery;
+    panel.createDiv({
+      cls: "mf-pity" + (hot ? " hot" : ""),
+      text: hot ? `pity ${g.pityEvery}/${g.pityEvery} · next roll is 🧩` : `pity ${gs.pityCounter}/${g.pityEvery}`,
+    });
+    panel.createDiv({ cls: "mf-pitybar" }).createEl("i").style.width = Math.min(100, (gs.pityCounter / g.pityEvery) * 100) + "%";
 
-    const btn = box.createEl("button", { cls: "mf-roll-btn" });
-    let label = `Roll Gacha (${fmt(g.cost)} chips)`;
-    if (limited) label += ` · ${rolls}/${g.maxRollsPerDay} today`; // §V43 counter, hidden when unlimited
-    btn.setText(label);
-    btn.setAttr("aria-label", `Roll the gacha for ${fmt(g.cost)} chips`);
-
-    const hint = box.createDiv({ cls: "mf-gacha-hint" });
-    const insufficient = bal < g.cost;
-    if (capped) { btn.disabled = true; btn.setAttr("title", "No rolls left today"); hint.addClass("err"); hint.setText("No rolls left today"); }
-    else if (insufficient) { btn.disabled = true; btn.setAttr("title", "Not enough chips"); hint.addClass("err"); hint.setText("Not enough chips"); }
-    else hint.setText(" ");
-    if (this.gachaAnimating) btn.disabled = true; // §V43 locked during reveal
-    btn.onclick = () => void this.doRoll(stage, box);
-  }
-
-  private paintStage(stage: HTMLElement): void {
-    stage.empty();
-    const r = this.gachaReveal;
-    if (!r) {
-      stage.addClass("pre"); // §V44 placeholder holds the area, no layout jump
-      stage.createDiv({ cls: "mf-g-big", text: "🎲" });
-      stage.createDiv({ cls: "mf-g-msg", text: "Roll the gacha to see your luck." });
-      return;
+    // §U4 Roll (0 pulls) stays visible but disabled; ×10 only from 10 pulls up.
+    const acts = panel.createDiv({ cls: "mf-acts" });
+    const x = gs.pulls;
+    const roll = acts.createEl("button", { cls: "mf-btn btn-primary mf-roll", text: `Roll (${x} pull${x === 1 ? "" : "s"})` });
+    roll.disabled = x < 1;
+    if (x < 1) roll.setAttr("title", "No pulls. Earn or buy more.");
+    roll.onclick = () => void this.doRoll(1);
+    this.lockEls.push(roll);
+    if (x >= 10) {
+      const r10 = acts.createEl("button", { cls: "mf-btn btn-primary", text: "Roll ×10" });
+      r10.onclick = () => void this.doRoll(10);
+      this.lockEls.push(r10);
     }
-    stage.removeClass("pre");
-    stage.toggleClass("win", r.win);
-    stage.createDiv({ cls: "mf-g-big", text: r.big });
-    stage.createDiv({ cls: "mf-g-msg", text: r.msg });
-    if (r.sub) stage.createDiv({ cls: "mf-g-sub", text: r.sub });
-    if (r.hint) stage.createDiv({ cls: "mf-g-dim", text: r.hint });
-  }
-
-  private async doRoll(stage: HTMLElement, box: HTMLElement): Promise<void> {
-    if (this.gachaAnimating) return;
-    this.gachaAnimating = true; // §V43 lock BEFORE await — double-click reentry guard
-    const res = await this.plugin.roll();
-    if (!res.ok) { this.gachaAnimating = false; return; } // release on denial
-    const rm = reducedMotion();
-    const o = res.outcome;
-    const value = o.value ?? 0;
-
-    // free_reward routes to the picker (or degrades on an empty pool). §V45,§V46
-    if (o.type === "free_reward") {
-      if (res.hasPool) { this.jackpot(box, rm); return; }
-      // §V46 empty pool → teasing headline, then honest dim hint. Roll still spent.
-      this.gachaReveal = {
-        big: "🎁", msg: "No rewards, huh? LOL too bad 🤣",
-        hint: "Every reward is sold out or at capacity — nothing to grant.", win: false,
-      };
-      this.commitReveal(stage, box, rm, "mf-anim-fade", null); // no confetti on a dud
-      return;
+    if (x < 1) acts.createDiv({ cls: "mf-emptybank", text: "No pulls. Earn or buy more." });
+    for (const [q, price] of [[1, g.topUpPrice], [g.bundleSize, g.bundlePrice]]) {
+      const b = acts.createEl("button", { cls: "mf-btn btn-ghost mf-buy", text: `+${q} pull${q === 1 ? "" : "s"} · ${price}🪙` });
+      b.disabled = bal < price;
+      if (bal < price) b.setAttr("title", "Not enough chips");
+      b.onclick = () => void p.buyPulls(q);
+      this.lockEls.push(b);
     }
 
-    if (o.type === "nothing") {
-      this.gachaReveal = { big: "🫠", msg: pick(NOTHING_TEXT), win: false };
-      this.commitReveal(stage, box, rm, "mf-anim-wobble", null);
-    } else if (o.type === "rebate_small") {
-      this.gachaReveal = { big: "🪙", msg: `+${fmt(value)} chips! 🪙`, win: true };
-      this.commitReveal(stage, box, rm, "mf-anim-bounce", { emojis: ["🪙"], n: 6 });
+    // reveal stage: idle capsule, or the last reveal settled in place
+    const stage = panel.createDiv({ cls: "mf-stage" });
+    stage.createSpan({ cls: "mf-skiphint", text: "tap to skip" });
+    const cells = stage.createDiv({ cls: "mf-cells" });
+    const result = stage.createDiv({ cls: "mf-result", attr: { "aria-live": "polite" } });
+    stage.onclick = () => this.skip?.();
+    if (this.lastCells.length) {
+      for (const n of this.buildCells(stage, cells, this.lastCells)) n.addClass("is-open");
+      stage.addClass("settled");
+      result.setText(rollSummary(this.lastCells) + (this.lastNote ? ` · ${this.lastNote}` : ""));
     } else {
-      this.gachaReveal = { big: "🪙", msg: `+${fmt(value)} chips!! 🎉`, win: true };
-      this.commitReveal(stage, box, rm, "mf-anim-pop", { emojis: ["🪙", "✨", "🎉"], n: 14 }); // coin shower
+      const idle: RevealCell = { d: { outcome: "nothing" }, tier: 0, emoji: "❔", short: "", line: "", chips: 0, shards: 0 };
+      this.buildCells(stage, cells, [idle]);
+      stage.addClass("idle");
+      result.createSpan({ cls: "mf-idlehint", text: x > 0 ? "Roll to reveal" : "Out of pulls" });
+    }
+
+    // roll log: one line per roll, newest first, this session only
+    const logbox = panel.createDiv({ cls: "mf-logbox" });
+    const lh = logbox.createDiv({ cls: "mf-log-h" });
+    lh.createSpan({ text: "Roll log" });
+    const more = lh.createEl("button");
+    more.onclick = () => { this.logOpen = !this.logOpen; paintLog(); };
+    const list = logbox.createDiv({ cls: "mf-log" });
+    const paintLog = (fresh = false): void => {
+      list.empty();
+      const n = this.rollLog.length;
+      if (!n) list.createDiv({ cls: "mf-log-empty", text: "No rolls yet this session." });
+      this.rollLog.slice(0, this.logOpen ? n : 4).forEach((l, i) => {
+        const row = list.createDiv({ cls: "mf-lg" + (fresh && i === 0 ? " new" : "") });
+        row.style.setProperty("--lc", `var(--mf-t${l.tier})`);
+        row.createSpan({ cls: "mf-lg-tm", text: l.t });
+        row.createSpan({ text: l.line });
+      });
+      more.setText(this.logOpen ? "Show less" : `Show all (${n})`);
+      more.toggle(n > 4);
+    };
+    paintLog();
+
+    // infinite shard cards
+    const shards = new Map<string, ShardRef>();
+    const sSec = this.gachaSec(root, "shards", "🧩 Shards", [
+      { text: `🧩 ${gs.finiteShards}` },
+      ...(ready ? [{ text: `${ready} ready`, pill: true }] : []),
+    ]);
+    if (!inf.length) sSec.createDiv({ cls: "mf-empty-q", text: "No infinite rewards yet." });
+    for (const r of inf) {
+      const have = gs.infiniteShards[r.name] ?? 0, cost = shardCostOf(r);
+      const card = sSec.createDiv({ cls: "mf-card mf-shard" });
+      const h = card.createDiv({ cls: "mf-shard-h" });
+      thumbEl(h, r);
+      h.createSpan({ cls: "mf-shard-nm", text: r.name, attr: { title: r.name } });
+      const btn = h.createEl("button", { cls: "mf-btn btn-primary", text: "Redeem" });
+      btn.onclick = () => void p.redeemInfinite(r);
+      this.lockEls.push(btn);
+      const fill = card.createDiv({ cls: "mf-shard-bar" }).createEl("i");
+      const lab = card.createDiv({ cls: "mf-shard-f" });
+      shards.set(r.name, { card, fill, lab, btn, cost });
+      paintShard(shards.get(r.name)!, have);
+    }
+
+    // finite pool and its redeem cards (§U5, §U10)
+    const badge = sSec.createDiv({ cls: "mf-pool" });
+    badge.appendText("🧩 ");
+    const pool = badge.createSpan({ cls: "tnum", text: String(gs.finiteShards) });
+    badge.createEl("small", { text: ` · ${g.finiteShardChips}🪙 each` });
+    if (gs.finiteShards > 0) {
+      for (const r of p.rewards.filter((x) => hasCapacity(x) && x.servings !== -1)) this.finiteCard(sSec, r, bal, gs.finiteShards);
+    } else {
+      sSec.createDiv({ cls: "mf-pool-hint", text: "No finite shards yet." });
+    }
+
+    this.gEls = { stage, cells, result, bank: bankN, chips: chipsN, pool, log: () => paintLog(true), shards };
+  }
+
+  /** §U2 one roll or ten. A ×10 is ten sequential `roll()` calls; the first failure stops it. */
+  private async doRoll(n: number): Promise<void> {
+    if (this.rolling || !this.gEls) return;
+    this.rolling = true; // §U3 locked before the first await, for the whole reveal
+    for (const b of this.lockEls) b.disabled = true;
+    const els = this.gEls;
+    const before = this.plugin.gachaState();
+    const chips0 = this.plugin.balance();
+    try {
+      const draws: Draw[] = [];
+      let failed = false;
+      for (let i = 0; i < n; i++) {
+        const res = await this.plugin.roll();
+        if (!res.ok) { failed = true; break; }
+        draws.push(res.draw);
+      }
+      if (draws.length) {
+        const cells = draws.map((d) => this.cellOf(d));
+        this.lastCells = cells;
+        this.lastNote = failed ? `stopped after ${draws.length} of ${n}` : "";
+        await this.reveal(els, cells, before, chips0);
+      }
+    } finally {
+      this.rolling = false;
+      this.skip = null;
+      this.render();
     }
   }
 
-  /** Shake → paint result → burst → unlock + full render. Reduced motion skips it all. §V44,§V47 */
-  private commitReveal(stage: HTMLElement, box: HTMLElement, rm: boolean, anim: string, particles: { emojis: string[]; n: number } | null): void {
-    const done = () => { this.gachaAnimating = false; this.render(); };
-    if (rm) { this.paintStage(stage); done(); return; } // §V47 no shake, no burst
-    stage.addClass("mf-shaking");
-    window.setTimeout(() => {
-      stage.removeClass("mf-shaking");
-      this.paintStage(stage);
-      stage.addClass(anim);
-      if (particles) this.burst(box, particles.emojis, particles.n);
-      window.setTimeout(done, 450);
-    }, 300);
+  /** §U2,§U3 capsule for one, card flip for ten (best last). Tap skips; reduced motion is instant. */
+  private async reveal(els: GachaEls, list: RevealCell[], before: GachaState, chips0: number): Promise<void> {
+    const { stage, cells, result } = els;
+    const multi = list.length > 1;
+    const rm = reducedMotion();
+    let skipped = rm;
+    const wake = new Set<() => void>();
+    const sleep = (ms: number) => new Promise<void>((res) => {
+      if (skipped || ms <= 0) return res();
+      const done = () => { window.clearTimeout(id); wake.delete(done); res(); };
+      const id = window.setTimeout(done, ms);
+      wake.add(done);
+    });
+    this.skip = () => { skipped = true; stage.addClass("skipped"); for (const f of [...wake]) f(); };
+
+    const pulse = (el: HTMLElement | null) => {
+      if (!el || skipped) return;
+      el.removeClass("mf-pop");
+      void el.offsetWidth;
+      el.addClass("mf-pop");
+    };
+    // the panel counters move as each cell opens; the ledger already holds the final state
+    const have = { ...before.infiniteShards };
+    let pool = before.finiteShards, chips = chips0;
+    els.bank.setText(String(Math.max(0, before.pulls - list.length)));
+    pulse(els.bank);
+    const apply = (c: RevealCell) => {
+      this.rollLog.unshift({ t: hhmm(), line: `🎲 → ${c.line}`, tier: c.tier });
+      els.log();
+      const ref = c.d.reward !== undefined ? els.shards.get(c.d.reward) : undefined;
+      if (ref) {
+        have[c.d.reward!] = (have[c.d.reward!] ?? 0) + 1;
+        paintShard(ref, have[c.d.reward!]);
+        ref.btn.disabled = true;
+        if (!skipped) { ref.card.removeClass("hit"); void ref.card.offsetWidth; ref.card.addClass("hit"); }
+      }
+      if (c.shards) { pool += c.shards; els.pool.setText(String(pool)); pulse(els.pool); }
+      if (c.chips) { chips += c.chips; els.chips.setText(fmt(chips)); pulse(els.chips); }
+    };
+
+    const nodes = this.buildCells(stage, cells, list);
+    stage.removeClass("idle", "settled");
+    stage.addClass("busy", multi ? "r2" : "r1");
+    if (rm) stage.addClass("skipped");
+    result.setText("");
+    const t = multi ? T10 : T1;
+    stage.style.setProperty("--open", t.open + "ms");
+    stage.style.setProperty("--flip", Math.round(t.open * 1.8) + "ms");
+    const open = (i: number) => {
+      const c = list[i], node = nodes[i];
+      node.addClass("is-open");
+      if (c.tier >= 4) node.addClass("big");
+      if (!skipped) this.fx(stage, node, c.tier, multi);
+      apply(c);
+    };
+    const order = list.map((_, i) => i).sort((a, b) => list[a].tier - list[b].tier); // best one last
+
+    if (!multi) {
+      const sh = SHAKE[list[0].tier];
+      stage.style.setProperty("--drop", DROP + "ms");
+      stage.style.setProperty("--lead", sh + "ms");
+      stage.style.setProperty("--shk", Math.min(sh, 110) + "ms");
+      stage.addClass("dropping");
+      await sleep(DROP);
+      stage.removeClass("dropping");
+      stage.addClass("shaking");
+      await sleep(sh);
+      open(0);
+      await sleep(T1.open + T1.settle);
+    } else {
+      stage.style.setProperty("--deal", Math.round(T10.lead * 0.6) + "ms");
+      stage.addClass("dealing");
+      await sleep(T10.lead);
+      for (let k = 0; k < order.length; k++) {
+        if (k === order.length - 1) await sleep(T10.hold);
+        open(order[k]);
+        await sleep(k < order.length - 1 ? T10.stagger : T10.open);
+      }
+      await sleep(T10.settle);
+    }
+    stage.removeClass("dropping", "shaking", "dealing", "busy");
+    result.setText(rollSummary(list));
   }
 
-  /** Fling emoji particles out from the reveal centre. Self-cleaning. §V44 (CSS + emoji only). */
-  private burst(box: HTMLElement, emojis: string[], n: number): void {
+  private buildCells(stage: HTMLElement, cells: HTMLElement, list: RevealCell[]): HTMLElement[] {
+    const multi = list.length > 1;
+    stage.toggleClass("r1", !multi);
+    stage.toggleClass("r2", multi);
+    cells.empty();
+    cells.className = "mf-cells " + (multi ? "multi" : "single");
+    return list.map((c, i) => {
+      const n = cells.createDiv({ cls: "mf-cell" + (c.d.pity ? " pity" : "") });
+      n.setAttr("style", `--glow:var(--mf-t${c.tier});--tier:${c.tier};--amp:${1.5 + c.tier * 1.2};--i:${i}`);
+      const vis = n.createDiv({ cls: "mf-vis" });
+      if (!multi) {
+        vis.createDiv({ cls: "a" });
+        vis.createDiv({ cls: "b" });
+        vis.createDiv({ cls: "seam" });
+        if (c.d.pity) vis.createDiv({ cls: "ribbon", text: "PITY" });
+        vis.createDiv({ cls: "item", text: c.emoji });
+      } else {
+        const inner = vis.createDiv({ cls: "in" });
+        inner.createDiv({ cls: "face back", text: "?" });
+        inner.createDiv({ cls: "face front" }).createDiv({ cls: "item", text: c.emoji });
+      }
+      n.createDiv({ cls: "mf-lbl", text: c.short });
+      return n;
+    });
+  }
+
+  /** Ring, particles, flash and (pity only) a leaf shake, sized by tier. */
+  private fx(stage: HTMLElement, node: HTMLElement, tier: number, multi: boolean): void {
+    const n = (multi ? [0, 5, 9, 14, 24, 40] : [0, 0, 4, 16, 28, 46])[tier]; // single: bursts only from chips up
+    const sr = stage.getBoundingClientRect(), nr = node.querySelector(".mf-vis")!.getBoundingClientRect();
+    const cx = nr.left + nr.width / 2 - sr.left, cy = nr.top + nr.height / 2 - sr.top;
+    const col = `var(--mf-t${tier})`;
+    const at = (cls: string) => {
+      const el = stage.createEl("i", { cls });
+      el.setAttr("style", `left:${cx}px;top:${cy}px;--c:${col}`);
+      return el;
+    };
+    if (!multi && tier >= 1) {
+      const ring = at("mf-ring");
+      ring.animate(
+        [{ transform: "translate(-50%,-50%) scale(.3)", opacity: 0.9 }, { transform: `translate(-50%,-50%) scale(${1 + tier * 0.35})`, opacity: 0 }],
+        { duration: 200 + tier * 40, easing: "ease-out" },
+      ).onfinish = () => ring.remove();
+    }
     for (let i = 0; i < n; i++) {
-      const p = box.createDiv({ cls: "mf-particle", text: pick(emojis) });
-      const ang = Math.random() * Math.PI * 2, dist = 60 + Math.random() * 70;
-      p.style.setProperty("--dx", `${Math.cos(ang) * dist}px`);
-      p.style.setProperty("--dy", `${Math.sin(ang) * dist - 30}px`);
-      p.style.setProperty("--rot", `${Math.random() * 720 - 360}deg`);
-      p.style.setProperty("--dur", `${0.7 + Math.random() * 0.5}s`);
-      p.style.marginLeft = `${Math.random() * 20 - 10}px`;
-      window.setTimeout(() => p.remove(), 1300);
+      const pt = at("mf-pt");
+      const ang = Math.random() * Math.PI * 2, d = (28 + Math.random() * 48) * (tier >= 4 ? 1.5 : 1);
+      pt.animate(
+        [{ transform: "translate(-50%,-50%) scale(1)", opacity: 1 },
+          { transform: `translate(calc(-50% + ${Math.cos(ang) * d}px),calc(-50% + ${Math.sin(ang) * d}px)) scale(0)`, opacity: 0 }],
+        { duration: 450 + Math.random() * 350, easing: "cubic-bezier(.1,.7,.3,1)" },
+      ).onfinish = () => pt.remove();
+    }
+    if (tier >= 4) {
+      const flash = stage.createDiv({ cls: "mf-flash" });
+      flash.style.setProperty("--c", col);
+      flash.animate([{ opacity: 0.55 }, { opacity: 0 }], { duration: 600 }).onfinish = () => flash.remove();
+    }
+    if (tier === 5) {
+      this.contentEl.animate(
+        [{ transform: "none" }, { transform: "translate(-3px,2px)" }, { transform: "translate(3px,-2px)" }, { transform: "translate(-2px,-1px)" }, { transform: "none" }],
+        { duration: 380 },
+      );
     }
   }
 
-  /** §V45 short non-blocking overlay, then the picker. Not the banned ConfirmModal. */
-  private jackpot(box: HTMLElement, rm: boolean): void {
-    const ov = box.createDiv({ cls: "mf-jackpot" });
-    ov.createDiv({ cls: "mf-jp-big" + (rm ? "" : " mf-anim-pop"), text: "🎁" });
-    ov.createDiv({ cls: "mf-jp-h", text: "JACKPOT! 🎉" });
-    ov.createDiv({ cls: "mf-jp-sub", text: "Pick your reward!" });
-    if (!rm) this.burst(box, ["🎉", "✨", "🎊", "⭐"], 22); // §V44 full centred celebration
-    let done = false;
-    const go = () => {
-      if (done) return; done = true;
-      this.gachaReveal = null; // fresh placeholder when we return home
-      this.gachaAnimating = false;
-      this.screen = "picker";
-      this.render();
-    };
-    ov.onclick = go; // tap dismisses early
-    const ms = rm ? 400 : this.plugin.settings.gacha.jackpotPopupMs;
-    window.setTimeout(go, ms);
+  /** A draw (or a stored roll row) as the stage, the roll log and the ledger show it. */
+  private cellOf(d: Draw): RevealCell {
+    const tier = drawTier(d);
+    if (d.outcome === "infinite") {
+      const e = this.plugin.rewards.find((r) => r.name === d.reward)?.emoji ?? "💠";
+      return { d, tier, emoji: e, short: "+1 shard", line: `${e} ${d.reward} +1 shard`, chips: 0, shards: 0 };
+    }
+    if (d.outcome === "finite") {
+      const n = d.pity ? this.plugin.settings.gacha.pityFinite : 1;
+      return { d, tier, emoji: "🧩", short: `+${n}🧩${d.pity ? " pity" : ""}`, line: `🧩 Finite shard +${n}${d.pity ? " · pity" : ""}`, chips: 0, shards: n };
+    }
+    if (d.outcome === "nothing") return { d, tier, emoji: "💨", short: "—", line: "nothing", chips: 0, shards: 0 };
+    const n = Number(d.outcome.slice(5)); // chips3 / chips5 / chips10
+    return { d, tier, emoji: "🪙", short: `+${n}🪙`, line: `+${n}🪙 chips`, chips: n, shards: 0 };
   }
-
-  // ---------------- PICKER (§V51) ----------------
-  private renderPicker(root: HTMLElement): void {
-    const head = root.createDiv({ cls: "mf-add-head" });
-    const back = head.createEl("button", { cls: "mf-back", text: "‹ Back" });
-    back.onclick = () => { this.screen = "home"; this.render(); }; // §V51 Back forfeits — no grant, no refund
-    head.createSpan({ cls: "mf-add-ttl", text: "Choose your free reward" });
-
-    root.createDiv({ cls: "mf-won", text: "🎉 Jackpot — pick one below. It lands in Waiting to claim, no chips spent." });
-
-    // §V51 every reward with capacity, price+balance ignored, sorted like the shop.
-    const pool = this.plugin.rewards.filter((r) => hasCapacity(r)).sort((a, b) => a.name.localeCompare(b.name));
-    this.section(root, "Available rewards", `${pool.length} available`);
-    for (const r of pool) this.pickerCard(root, r);
-    root.createDiv({ cls: "mf-empty-q", text: "Back forfeits the win — the roll's chips stay spent, nothing is granted." });
-  }
-
-  private pickerCard(root: HTMLElement, r: Reward): void {
-    const card = root.createDiv({ cls: "mf-card mf-pick-card" + (hasThumbSlot(r) ? " has-thumb" : "") });
-    card.tabIndex = 0;
-    thumbEl(card, r);
-    const body = card.createDiv({ cls: "mf-card-body" });
-    const top = body.createDiv({ cls: "mf-top" });
-    const main = top.createDiv({ cls: "mf-top-main" });
-    main.createSpan({ cls: "mf-name", text: r.name });
-    top.createSpan({ cls: "mf-badge avail", text: "Free" }); // §V51 Free badge in place of price + buy
-    descEl(body, r);
-    body.createDiv({ cls: "mf-counts", text: countsLine(r) });
-    const grant = async () => {
-      if (!reducedMotion()) { card.addClass("mf-pulse"); await sleep(150); } // §V51 optional pulse before swap
-      await this.plugin.grantFreeReward(r);
-      this.screen = "home";
-      this.render();
-    };
-    card.onclick = () => void grant();
-    card.onkeydown = (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); void grant(); } };
-  }
-
 
   // ---------------- GAMING (§V69-§V83) ----------------
 
@@ -1084,6 +1357,7 @@ export class MilleFeuilleView extends ItemView {
       if (f.thumb.trim()) r.thumbnail = f.thumb.trim();
       if (f.emoji.trim()) r.emoji = f.emoji.trim(); // §V56 write only when non-empty
       if (f.desc.trim()) r.desc = f.desc.trim();
+      if (prev?.shardCost !== undefined) r.shardCost = prev.shardCost; // §H5 not on the form yet; keep it
       if (prev) await this.plugin.updateReward(prev.name, r);
       else await this.plugin.addReward(r);
       this.editing = null;
@@ -1093,7 +1367,6 @@ export class MilleFeuilleView extends ItemView {
   }
 }
 
-function pick<T>(a: T[]): T { return a[Math.floor(Math.random() * a.length)]; }
 const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
 
 /** One mark per chip, up to the per-match cap. §V62,§V69 */
@@ -1120,7 +1393,6 @@ function recentMons(sessions: { session: Session }[]): string[] {
   }
   return out;
 }
-const sleep = (ms: number): Promise<void> => new Promise((r) => window.setTimeout(r, ms));
 
 function field(root: HTMLElement, label: string): HTMLElement {
   const wrap = root.createDiv({ cls: "mf-field" });

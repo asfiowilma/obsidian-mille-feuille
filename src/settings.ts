@@ -2,7 +2,7 @@ import { App, PluginSettingTab, Setting } from "obsidian";
 import type MilleFeuillePlugin from "./main.js";
 import { DEFAULT_ECONOMY, type Economy } from "./economy.js";
 import { DEFAULT_MESSAGES, type Messages } from "./messages.js";
-import { DEFAULT_GACHA, type GachaConfig, type GachaOutcome } from "./gacha.js";
+import { DEFAULT_GACHA, tableSum, type GachaConfig, type GachaTable } from "./gacha.js";
 import { DEFAULT_GAMING, parseThresholds, parseBands, type GamingConfig } from "./gaming.js";
 
 export interface MilleFeuilleSettings {
@@ -28,7 +28,7 @@ export const DEFAULT_SETTINGS: MilleFeuilleSettings = {
 // Single-line toast message ids (claim handled separately as a list).
 const MESSAGE_IDS: (keyof Messages)[] = [
   "mint", "milestone", "critSuffix", "refund", "purchase", "added", "deleted",
-  "soldOut", "fullyClaimed", "afford", "firstChip", "monthly", "critStreak",
+  "soldOut", "fullyClaimed", "afford", "firstChip", "monthly", "critStreak", "redeem",
 ];
 
 const linesToList = (s: string): string[] =>
@@ -130,13 +130,13 @@ export class MilleFeuilleSettingTab extends PluginSettingTab {
     this.renderMessages(containerEl, save);
   }
 
-  // §V37,§V42 — toggle always shown; cost/table/limit/popup hidden when off. Rebuild via display().
+  // §V114 — toggle always shown; every other gacha field hidden when off. Rebuild via display().
   private renderGacha(el: HTMLElement, save: () => Promise<void>): void {
     const g = this.plugin.settings.gacha;
     new Setting(el).setName("Gacha").setHeading();
     new Setting(el)
       .setName("Enable gacha")
-      .setDesc("Pay chips to roll for rebates and free rewards. Off hides all gacha UI.")
+      .setDesc("Tasks earn pulls; a pull rolls for shards or chips. Off blocks every gacha action, tasks still pay chips.")
       .addToggle((t) =>
         t.setValue(g.enabled).onChange(async (v) => {
           g.enabled = v; await save(); this.display(); // full rebuild reveals/hides the fields
@@ -144,26 +144,29 @@ export class MilleFeuilleSettingTab extends PluginSettingTab {
       );
     if (!g.enabled) return;
 
-    numberField(el, "Cost per roll", "Chips spent on each roll.", g.cost, async (v) => {
-      g.cost = v; await save();
-    });
-    numberField(el, "Max rolls per day", "0 = no limit. Counted live from the ledger.", g.maxRollsPerDay, async (v) => {
-      g.maxRollsPerDay = v; await save();
-    });
-    numberField(el, "Jackpot popup (ms)", "How long the free-reward celebration stays on screen.", g.jackpotPopupMs, async (v) => {
-      g.jackpotPopupMs = v; await save();
-    });
-    new Setting(el)
-      .setName("Outcomes table")
-      .setDesc("One per line: type weight [value]. Types: nothing, rebate_small, rebate_big, free_reward. Probability = weight ÷ total.")
-      .addTextArea((t) => {
-        t.setValue(outcomesToStr(g.outcomes)).onChange(async (v) => {
-          const parsed = strToOutcomes(v);
-          if (parsed.length) { g.outcomes = parsed; await save(); }
-        });
-        t.inputEl.rows = 4;
-        t.inputEl.style.width = "300px";
-      });
+    const int = (name: string, desc: string, key: GachaScalar) =>
+      intField(el, name, desc, g[key], 1, async (v) => { g[key] = v; await save(); });
+    int("Pity every", "Rolls with no finite shard before the next roll is forced to one.", "pityEvery");
+    int("Pity shards", "Finite shards a pity grants.", "pityFinite");
+    int("Daily pull cap", "Task-earned pulls per day. Bought pulls don't count.", "pullDailyCap");
+    int("Single pull price", "Chips for 1 pull.", "topUpPrice");
+    int("Bundle size", "Pulls in a bundle.", "bundleSize");
+    int("Bundle price", "Chips for a bundle.", "bundlePrice");
+    int("Finite shard value", "Chips one finite shard pays toward a finite reward.", "finiteShardChips");
+    int("Infinite shard value", "Chips one infinite shard is shown as.", "infiniteShardChips");
+
+    // §V114 the table is six weights; the warning line is the only check, nothing is blocked.
+    new Setting(el).setName("Drop table").setDesc("Weights per outcome. Chance = weight ÷ total.");
+    let warn: HTMLElement;
+    const sayWarn = () => {
+      const sum = tableSum(g.table);
+      warn.setText(sum === 100 ? "" : `Table adds up to ${sum}, not 100.`);
+    };
+    for (const [key, name] of TABLE_FIELDS) {
+      intField(el, name, "", g.table[key], 0, async (v) => { g.table[key] = v; await save(); sayWarn(); });
+    }
+    warn = el.createDiv({ cls: "setting-item-description mod-warning" });
+    sayWarn();
   }
 
   // §V58 — toggle always shown; every other gaming field hidden when off. Rebuild via display().
@@ -201,8 +204,8 @@ export class MilleFeuilleSettingTab extends PluginSettingTab {
       .setDesc("Ask once per session, on the log screen. The goal never changes a score.")
       .addToggle((t) => t.setValue(g.promptFocus).onChange(async (v) => { g.promptFocus = v; await save(); }));
 
-    // §V60,§V61 both tables are text areas with a parser — same pattern as the gacha outcomes
-    // table. A line the parser can't read is skipped, and the count line is how you notice.
+    // §V60,§V61 both tables are text areas with a parser. A line the parser can't read is
+    // skipped, and the count line is how you notice.
     dslField(el, "Metrics", "One per line: stat op value : points. Stats: deaths, farm, damage (k), points, ray, focus. Every line that passes adds its points.",
       g.thresholds, DEFAULT_GAMING.thresholds, (v) => parseThresholds(v).length, "threshold",
       async (v) => { g.thresholds = v; await save(); });
@@ -282,22 +285,23 @@ function strToMap(s: string): Record<string, number> {
   return out;
 }
 
-function outcomesToStr(os: GachaOutcome[]): string {
-  return os.map((o) => `${o.type} ${o.weight}${o.value !== undefined ? " " + o.value : ""}`).join("\n");
-}
-function strToOutcomes(s: string): GachaOutcome[] {
-  const types = new Set(["nothing", "rebate_small", "rebate_big", "free_reward"]);
-  const out: GachaOutcome[] = [];
-  for (const line of s.split("\n")) {
-    const [type, w, v] = line.trim().split(/\s+/);
-    if (!types.has(type)) continue;
-    const weight = Number(w);
-    if (!(weight >= 0)) continue;
-    const o: GachaOutcome = { type: type as GachaOutcome["type"], weight };
-    if (v !== undefined && !Number.isNaN(Number(v))) o.value = Number(v);
-    out.push(o);
-  }
-  return out;
+type GachaScalar = Exclude<keyof GachaConfig, "enabled" | "table">;
+const TABLE_FIELDS: [keyof GachaTable, string][] = [
+  ["infiniteShard", "Infinite shard"], ["finiteShard", "Finite shard"], ["chips3", "3 chips"],
+  ["chips5", "5 chips"], ["chips10", "10 chips"], ["nothing", "Nothing"],
+];
+
+/** §V114 integer field: a value that isn't an integer ≥ `min` is ignored, like numberField ignores NaN. */
+function intField(el: HTMLElement, name: string, desc: string, value: number, min: number, onChange: (v: number) => Promise<void>): void {
+  new Setting(el)
+    .setName(name)
+    .setDesc(desc)
+    .addText((t) =>
+      t.setValue(String(value)).onChange(async (v) => {
+        const n = Number(v.trim());
+        if (v.trim() !== "" && Number.isInteger(n) && n >= min) await onChange(n);
+      })
+    );
 }
 
 /**

@@ -313,6 +313,7 @@ function rewardNote(r: Reward): string {
   if (r.thumbnail) fm.thumbnail = r.thumbnail;
   if (r.desc) fm.desc = r.desc; // §V52 omit when absent
   if (r.emoji) fm.emoji = r.emoji;
+  if (r.shardCost !== undefined) fm.shardCost = r.shardCost; // §H5 omit when absent
   return `---\n${stringifyYaml(fm)}---\n`;
 }
 
@@ -334,6 +335,8 @@ function normalizeReward(fm: Record<string, unknown>): Reward {
   if (typeof fm.thumbnail === "string") r.thumbnail = fm.thumbnail;
   if (typeof fm.desc === "string") r.desc = fm.desc;
   if (typeof fm.emoji === "string") r.emoji = fm.emoji;
+  // §H5 integer ≥ 1 or absent; a bad value falls back to the default rather than blocking redeem.
+  if (typeof fm.shardCost === "number" && Number.isInteger(fm.shardCost) && fm.shardCost >= 1) r.shardCost = fm.shardCost;
   r.state = deriveState(r);
   return r;
 }

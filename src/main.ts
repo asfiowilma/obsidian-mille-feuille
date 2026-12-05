@@ -19,8 +19,11 @@ import {
   type CreditEntry,
 } from "./ledger.js";
 import type { Reward } from "./rewards.js";
-import { isSoldOut, purchase, claim as claimReward, slug, hasCapacity, grantFree } from "./rewards.js";
-import { canRoll, rollOutcome, rollNet, type GachaOutcome, type RollDenial } from "./gacha.js";
+import { isSoldOut, purchase, claim as claimReward, slug } from "./rewards.js";
+import {
+  gachaState, earnPull, reversePull, buyPulls, rollGacha, redeemInfinite, redeemFinite, migrateGacha,
+  type GachaState, type Draw, type BuyDenial, type RollDenial, type RedeemDenial,
+} from "./gacha.js";
 import { parseLine, habitKey, taskKeys, decideAction, inScanScope, type ScanScope } from "./scan.js";
 import {
   parseThresholds, parseBands, pendingOf, pendingChips, matchChips, countBatches, taskBlock,
@@ -331,6 +334,8 @@ export default class MilleFeuillePlugin extends Plugin {
       };
       this.entries.push(entry);
       sink.push(entry);
+      const earn = earnPull(this.settings.gacha, this.entries, entry, today()); // §V102
+      if (earn) { this.entries.push(earn); sink.push(earn); }
       if (!quiet) {
         const m = this.settings.messages;
         const critText = pay.crit ? renderMsg(m, "critSuffix", {}) : "";
@@ -351,6 +356,8 @@ export default class MilleFeuillePlugin extends Plugin {
     const rev: LedgerEntry = { kind: "reversal", date: today(), reversalOf: creditedKey, chips: -frozen.chips };
     this.entries.push(rev);
     sink.push(rev);
+    const unpull = reversePull(this.settings.gacha, this.entries, creditedKey, today()); // §V103,D2
+    if (unpull) { this.entries.push(unpull); sink.push(unpull); }
     if (!quiet) {
       notify(renderMsg(this.settings.messages, "refund", { chips: frozen.chips }));
       this.streak.onCredit(false); // uncheck breaks streak
@@ -408,48 +415,82 @@ export default class MilleFeuillePlugin extends Plugin {
     }
   }
 
-  // ---- gacha (anti-loop: writes only spend entries, never credit) §V3,§V40 ----
-  /** §V37,§V38,§V39,§V40. Guards, writes the net-chips roll entry, returns the reveal payload. */
-  async roll(): Promise<
-    | { ok: false; reason: RollDenial }
-    | { ok: true; outcome: GachaOutcome; net: number; hasPool: boolean }
-  > {
-    const g = this.settings.gacha;
-    const guard = canRoll(g, this.entries, this.balance(), today());
-    if (!guard.ok) return guard;
-    const outcome = rollOutcome(g, this.rng);
-    const net = rollNet(g.cost, outcome);
-    const spend: LedgerEntry = {
-      kind: "spend", date: today(), subtype: "gacha", chips: net, outcome: outcome.type,
-    };
-    if (outcome.value !== undefined && (outcome.type === "rebate_small" || outcome.type === "rebate_big"))
-      spend.value = outcome.value; // §V41 stat source
-    this.entries.push(spend);
-    await this.store.appendLedger(spend);
-    await this.store.writeWalletCache(this.balance());
-    this.afford.check(this.rewards, this.balance()); // rebate can move affordability baseline
-    // §V46: pool checked AFTER the roll, never before (no info leak).
-    const hasPool = this.rewards.some((r) => hasCapacity(r));
-    return { ok: true, outcome, net, hasPool };
+  // ---- shard gacha v2 (§V102-§V114). Chips move only on roll/pull-buy/shard-spend rows, never
+  // a credit (§V115). Every op is a no-op while `gacha.enabled` is false (§H3). ----
+
+  /** §V112 derived from the ledger on every call. */
+  gachaState(): GachaState {
+    return gachaState(this.entries, this.rewards, this.settings.gacha, today());
   }
 
-  /** §V48,§V49,§V50: free win = open purchase at no cost + gacha grant marker. */
-  async grantFreeReward(r: Reward): Promise<boolean> {
-    if (this.busy) return false; // double-click guard
+  /** §V105 `qty` must be 1 or `bundleSize`. */
+  async buyPulls(qty: number): Promise<{ ok: true } | { ok: false; reason: BuyDenial | "busy" | "write-failed" }> {
+    return this.gachaTxn(async () => {
+      const res = buyPulls(this.settings.gacha, qty, this.balance(), today());
+      if (!res.ok) return res;
+      return (await this.writeGacha([res.entry])) ? { ok: true as const } : { ok: false as const, reason: "write-failed" as const };
+    });
+  }
+
+  /** §V106-§V108 spend one pull, write the roll (+ shard grant), return the draw. */
+  async roll(): Promise<{ ok: true; draw: Draw } | { ok: false; reason: RollDenial | "busy" | "write-failed" }> {
+    return this.gachaTxn(async () => {
+      const res = rollGacha(this.settings.gacha, this.entries, this.rewards, today(), this.rng);
+      if (!res.ok) return res;
+      return (await this.writeGacha(res.rows)) ? { ok: true as const, draw: res.draw } : { ok: false as const, reason: "write-failed" as const };
+    });
+  }
+
+  /** §V110,H6 shards only; the reward gets an open purchase. */
+  async redeemInfinite(r: Reward): Promise<{ ok: true } | { ok: false; reason: RedeemDenial | "busy" | "write-failed" }> {
+    return this.gachaTxn(async () => {
+      const res = redeemInfinite(this.settings.gacha, this.entries, this.rewards, r, today());
+      if (!res.ok) return res;
+      if (!(await this.writeGacha([res.entry]))) return this.undoRedeem();
+      await this.store.writeReward(r);
+      notify(renderMsg(this.settings.messages, "redeem", { name: r.name, shards: res.entry.qty }));
+      return { ok: true as const };
+    });
+  }
+
+  /** §V111,H7 `s` finite shards + `c` chips; the reward gets an open purchase. */
+  async redeemFinite(r: Reward, s: number): Promise<{ ok: true; c: number } | { ok: false; reason: RedeemDenial | "busy" | "write-failed" }> {
+    return this.gachaTxn(async () => {
+      const res = redeemFinite(this.settings.gacha, this.entries, this.rewards, r, s, this.balance(), today());
+      if (!res.ok) return res;
+      if (!(await this.writeGacha([res.entry]))) return this.undoRedeem();
+      await this.store.writeReward(r);
+      notify(renderMsg(this.settings.messages, "redeem", { name: r.name, shards: s }) + (res.c ? ` + ${res.c}🪙` : ""));
+      return { ok: true as const, c: res.c };
+    });
+  }
+
+  /** The redeem already opened a purchase on the in-memory reward; re-read so it matches disk. */
+  private async undoRedeem(): Promise<{ ok: false; reason: "write-failed" }> {
+    this.rewards = await this.store.readRewards();
+    this.refreshViews();
+    return { ok: false, reason: "write-failed" };
+  }
+
+  /** Money-path lock shared by every gacha op — same double-click guard as `buy`. */
+  private async gachaTxn<T>(fn: () => Promise<T>): Promise<T | { ok: false; reason: "busy" }> {
+    if (this.busy) return { ok: false, reason: "busy" };
     this.busy = true;
     try {
-      if (!grantFree(r, today())) return false;
-      const marker: LedgerEntry = {
-        kind: "spend", date: today(), reward: r.name, price: 0, subtype: "gacha", outcome: "free_reward",
-      };
-      this.entries.push(marker);
-      await this.store.appendLedger(marker);
-      await this.store.writeReward(r);
-      this.refreshViews();
-      return true;
+      return await fn();
     } finally {
       this.busy = false;
     }
+  }
+
+  /** Push + write one op's rows together; `flush` rolls them back from memory on failure. */
+  private async writeGacha(rows: LedgerEntry[]): Promise<boolean> {
+    this.entries.push(...rows);
+    if (!(await this.flush(rows))) return false;
+    await this.store.writeWalletCache(this.balance());
+    this.afford.check(this.rewards, this.balance()); // chips moved; keep the affordability baseline current
+    this.refreshViews();
+    return true;
   }
 
   async addReward(r: Reward): Promise<void> {
@@ -565,6 +606,8 @@ export default class MilleFeuillePlugin extends Plugin {
 
   async loadSettings(): Promise<void> {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    this.settings.gacha = migrateGacha(this.settings.gacha); // §V114,H4 drop v0.5 keys, fill new ones
+    this.settings.messages = { ...DEFAULT_SETTINGS.messages, ...this.settings.messages }; // a saved set predates newer keys (`redeem`)
   }
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
